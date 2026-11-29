@@ -258,6 +258,24 @@ impl MerkleForest {
         self.trees.values().map(MerkleTree::leaf_count).sum()
     }
 
+    /// Each tree's leaf count by tree number: one past its highest filled
+    /// position, so a zero leaf a checkpoint left out still counts. Earlier
+    /// trees can hold fewer than `TREE_LEAF_COUNT` leaves, since a batch that
+    /// does not fit starts a new tree.
+    #[must_use]
+    pub fn tree_leaf_counts(&self) -> BTreeMap<u32, u64> {
+        self.trees
+            .iter()
+            .map(|(id, tree)| {
+                let count = tree
+                    .leaves
+                    .last_key_value()
+                    .map_or(0, |(position, _)| position + 1);
+                (*id, count)
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn leaf_at(&self, tree_number: u32, position: u64) -> Option<U256> {
         self.trees
@@ -564,6 +582,25 @@ mod tests {
                 (2, 1, uint!(202_U256)),
             ]
         );
+    }
+
+    #[test]
+    fn tree_leaf_counts_report_a_tree_that_ended_short() {
+        let mut forest = MerkleForest::new();
+        // Tree 0 stopped at 3 leaves when the next batch rolled over into tree 1. Its checkpoint
+        // holds a zero leaf at position 1, which loading leaves out.
+        forest
+            .replace_tree_ordered_leaves(0, 3, [uint!(11_U256), MERKLE_ZERO_VALUE, uint!(13_U256)])
+            .unwrap();
+        forest
+            .insert_updates([0, 1].into_iter().map(|tree_position| MerkleTreeUpdate {
+                tree_number: 1,
+                tree_position,
+                hash: U256::from(tree_position + 1),
+            }))
+            .unwrap();
+
+        assert_eq!(forest.tree_leaf_counts(), BTreeMap::from([(0, 3), (1, 2)]));
     }
 
     #[test]
