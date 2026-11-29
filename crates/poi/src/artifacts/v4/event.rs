@@ -164,6 +164,11 @@ impl EventArtifact {
 
     pub fn verify_signatures(&self) -> Result<(), Error> {
         for event in &self.events {
+            // Upstream left some historical Shields unsigned. The publisher-signed descriptors
+            // and replay roots authenticate them here, so only artifacts accept them.
+            if event.event_type == PoiEventType::Shield && event.signature == [0; 64] {
+                continue;
+            }
             verify_poi_event(
                 &SignedPoiEvent {
                     index: event.event_index,

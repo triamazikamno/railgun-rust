@@ -4,15 +4,12 @@ use thiserror::Error;
 
 use crate::poi::{PoiEventType, SignedBlockedShield, SignedPoiEvent};
 
+/// Verifies `event` against `list_key`. Every event needs a valid signature here; only an
+/// authenticated artifact admits historical unsigned Shields, see
+/// [`EventArtifact::verify_signatures`](crate::artifacts::v4::EventArtifact::verify_signatures).
 pub fn verify_poi_event(event: &SignedPoiEvent, list_key: &[u8; 32]) -> Result<(), VerifyError> {
     let public_key = VerifyingKey::from_bytes(list_key).map_err(VerifyError::PublicKey)?;
     let signature_bytes = decode_hex(&event.signature).map_err(VerifyError::SignatureHex)?;
-    if event.event_type == PoiEventType::Shield
-        && signature_bytes.len() == 64
-        && signature_bytes.iter().all(|byte| *byte == 0)
-    {
-        return Ok(());
-    }
     let signature = Signature::from_slice(&signature_bytes).map_err(VerifyError::Signature)?;
     if public_key
         .verify(&canonical_poi_event_message(event), &signature)
@@ -258,14 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_historical_unsigned_shield_events() {
+    fn rejects_unsigned_events_of_every_type() {
         let signing_key = signing_key();
-        let mut unsigned_shield = signed_event(PoiEventType::Shield);
-        unsigned_shield.signature = "00".repeat(64);
-        verify_poi_event(&unsigned_shield, signing_key.verifying_key().as_bytes())
-            .expect("historical unsigned Shield event");
-
         for event_type in [
+            PoiEventType::Shield,
             PoiEventType::Transact,
             PoiEventType::Unshield,
             PoiEventType::LegacyTransact,
@@ -274,12 +267,6 @@ mod tests {
             unsigned.signature = "00".repeat(64);
             assert!(verify_poi_event(&unsigned, signing_key.verifying_key().as_bytes()).is_err());
         }
-
-        unsigned_shield.signature = "00".repeat(63);
-        assert!(
-            verify_poi_event(&unsigned_shield, signing_key.verifying_key().as_bytes()).is_err()
-        );
-        assert!(verify_poi_event(&unsigned_shield, &[0xff; 32]).is_err());
     }
 
     #[test]

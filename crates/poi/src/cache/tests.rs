@@ -716,10 +716,10 @@ async fn public_range_sync_rejects_mismatched_cursors_before_requesting() {
 }
 
 #[tokio::test]
-async fn public_range_sync_rejects_invalid_event_signature() {
+async fn public_range_sync_rejects_unsigned_shield_event() {
     let commitment = FixedBytes::from([0x66; 32]);
     let mut invalid = event(0, commitment);
-    invalid.signed_poi_event.event_type = PoiEventType::Transact;
+    invalid.signed_poi_event.event_type = PoiEventType::Shield;
     invalid.signed_poi_event.signature = "00".repeat(64);
     let mock = spawn_json_rpc(vec![json_rpc_result(&json!([invalid]))]);
     let mut cache = PoiCache::new(identity());
