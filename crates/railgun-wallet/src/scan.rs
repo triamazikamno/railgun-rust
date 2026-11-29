@@ -29,6 +29,8 @@ pub enum WalletScanError {
     Decode(#[from] SolError),
     #[error("log missing required metadata: {0}")]
     MissingLogMetadata(&'static str),
+    #[error("log field out of range: {0}")]
+    OutOfRange(&'static str),
 }
 
 pub type WalletScanKeys = ViewingKeyData;
@@ -218,8 +220,8 @@ impl WalletScanInputRows {
             if topic0 == Transact::SIGNATURE_HASH {
                 let event = Transact::decode_log(&raw_log.inner)?.data;
 
-                let tree_number: u32 = event.treeNumber.to();
-                let start_pos: u64 = event.startPosition.to();
+                let tree_number: u32 = log_field(event.treeNumber, "treeNumber")?;
+                let start_pos: u64 = log_field(event.startPosition, "startPosition")?;
                 let commitment_hashes = &event.hash;
                 let source = source_from_log(raw_log, block_timestamps)?;
                 for (index, ciphertext) in event.ciphertext.iter().enumerate() {
@@ -245,8 +247,8 @@ impl WalletScanInputRows {
             } else if topic0 == Shield::SIGNATURE_HASH {
                 let event = Shield::decode_log(&raw_log.inner)?.data;
 
-                let tree_number: u32 = event.treeNumber.to();
-                let start_pos: u64 = event.startPosition.to();
+                let tree_number: u32 = log_field(event.treeNumber, "treeNumber")?;
+                let start_pos: u64 = log_field(event.startPosition, "startPosition")?;
                 let source = source_from_log(raw_log, block_timestamps)?;
                 rows.push_shield_event_rows(
                     tree_number,
@@ -258,8 +260,8 @@ impl WalletScanInputRows {
             } else if topic0 == RailgunLegacyShieldEvents::Shield::SIGNATURE_HASH {
                 let event = RailgunLegacyShieldEvents::Shield::decode_log(&raw_log.inner)?.data;
 
-                let tree_number: u32 = event.treeNumber.to();
-                let start_pos: u64 = event.startPosition.to();
+                let tree_number: u32 = log_field(event.treeNumber, "treeNumber")?;
+                let start_pos: u64 = log_field(event.startPosition, "startPosition")?;
                 let source = source_from_log(raw_log, block_timestamps)?;
                 rows.push_shield_event_rows(
                     tree_number,
@@ -270,7 +272,7 @@ impl WalletScanInputRows {
                 );
             } else if topic0 == Nullifiers::SIGNATURE_HASH {
                 let event = Nullifiers::decode_log(&raw_log.inner)?.data;
-                let tree_number: u32 = event.treeNumber.to();
+                let tree_number: u32 = log_field(event.treeNumber, "treeNumber")?;
                 let source = source_from_log(raw_log, block_timestamps)?;
                 for nullifier in event.nullifier {
                     rows.nullifiers.push(IndexedNullifierInput {
@@ -293,8 +295,8 @@ impl WalletScanInputRows {
             } else if topic0 == CommitmentBatch::SIGNATURE_HASH {
                 let event = CommitmentBatch::decode_log(&raw_log.inner)?.data;
 
-                let tree_number: u32 = event.treeNumber.to();
-                let start_pos: u64 = event.startPosition.to();
+                let tree_number: u32 = log_field(event.treeNumber, "treeNumber")?;
+                let start_pos: u64 = log_field(event.startPosition, "startPosition")?;
                 let source = source_from_log(raw_log, block_timestamps)?;
                 for (index, ciphertext) in event.ciphertext.iter().enumerate() {
                     let Some(expected_hash) = event.hash.get(index).copied() else {
@@ -324,8 +326,8 @@ impl WalletScanInputRows {
             } else if topic0 == GeneratedCommitmentBatch::SIGNATURE_HASH {
                 let event = GeneratedCommitmentBatch::decode_log(&raw_log.inner)?.data;
 
-                let tree_number: u32 = event.treeNumber.to();
-                let start_pos: u64 = event.startPosition.to();
+                let tree_number: u32 = log_field(event.treeNumber, "treeNumber")?;
+                let start_pos: u64 = log_field(event.startPosition, "startPosition")?;
                 let source = source_from_log(raw_log, block_timestamps)?;
                 for (index, preimage) in event.commitments.iter().enumerate() {
                     let Some(encrypted_random) = event.encryptedRandom.get(index) else {
@@ -738,6 +740,10 @@ fn scan_shield_commitment(
     ))
 }
 
+fn log_field<T: TryFrom<U256>>(value: U256, field: &'static str) -> Result<T, WalletScanError> {
+    T::try_from(value).map_err(|_| WalletScanError::OutOfRange(field))
+}
+
 fn source_from_log(
     log: &Log,
     block_timestamps: &HashMap<u64, u64>,
@@ -769,22 +775,18 @@ mod tests {
     use alloy_rpc_types_eth::Log;
     use broadcaster_core::contracts::railgun::{CommitmentCiphertext, Transact};
 
-    use super::WalletScanInputRows;
+    use super::{WalletScanError, WalletScanInputRows};
 
-    #[test]
-    fn rpc_transact_log_preserves_complete_ciphertext() {
-        let ciphertext = CommitmentCiphertext {
-            ciphertext: std::array::from_fn(|index| FixedBytes::from([index as u8 + 1; 32])),
-            blindedSenderViewingKey: FixedBytes::from([0x11; 32]),
-            blindedReceiverViewingKey: FixedBytes::from([0x22; 32]),
-            annotationData: Bytes::from(vec![0x33, 0x34]),
-            memo: Bytes::from(vec![0x44, 0x45]),
-        };
+    fn transact_log(
+        tree_number: U256,
+        start_position: U256,
+        ciphertext: CommitmentCiphertext,
+    ) -> Log {
         let encoded = Transact {
-            treeNumber: U256::from(7),
-            startPosition: U256::from(9),
+            treeNumber: tree_number,
+            startPosition: start_position,
             hash: vec![FixedBytes::from([0x55; 32])],
-            ciphertext: vec![ciphertext.clone()],
+            ciphertext: vec![ciphertext],
         }
         .encode_log_data();
         let topics = encoded
@@ -792,7 +794,7 @@ mod tests {
             .iter()
             .map(|topic| format!("{topic:#x}"))
             .collect::<Vec<_>>();
-        let log: Log = serde_json::from_value(serde_json::json!({
+        serde_json::from_value(serde_json::json!({
             "address": format!("{:#x}", Address::from([0xaa; 20])),
             "topics": topics,
             "data": format!("0x{}", hex::encode(encoded.data)),
@@ -803,7 +805,23 @@ mod tests {
             "logIndex": "0x0",
             "removed": false,
         }))
-        .expect("deserialize transact log");
+        .expect("deserialize transact log")
+    }
+
+    fn sample_ciphertext() -> CommitmentCiphertext {
+        CommitmentCiphertext {
+            ciphertext: std::array::from_fn(|index| FixedBytes::from([index as u8 + 1; 32])),
+            blindedSenderViewingKey: FixedBytes::from([0x11; 32]),
+            blindedReceiverViewingKey: FixedBytes::from([0x22; 32]),
+            annotationData: Bytes::from(vec![0x33, 0x34]),
+            memo: Bytes::from(vec![0x44, 0x45]),
+        }
+    }
+
+    #[test]
+    fn rpc_transact_log_preserves_complete_ciphertext() {
+        let ciphertext = sample_ciphertext();
+        let log = transact_log(U256::from(7), U256::from(9), ciphertext.clone());
         let rows = WalletScanInputRows::from_logs(&[log], &HashMap::from([(105, 1_700_000_105)]))
             .expect("normalize transact log");
         let row = &rows.transact_commitments[0];
@@ -825,5 +843,16 @@ mod tests {
         assert_eq!(row.source.tx_hash, FixedBytes::from([0xcc; 32]));
         assert_eq!(row.source.block_number, 105);
         assert_eq!(row.source.block_timestamp, 1_700_000_105);
+    }
+
+    #[test]
+    fn rpc_transact_log_rejects_out_of_range_tree_number() {
+        let log = transact_log(U256::from(1u64 << 32), U256::from(9), sample_ciphertext());
+        let result = WalletScanInputRows::from_logs(&[log], &HashMap::from([(105, 1_700_000_105)]));
+
+        assert!(matches!(
+            result,
+            Err(WalletScanError::OutOfRange("treeNumber"))
+        ));
     }
 }
