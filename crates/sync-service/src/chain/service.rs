@@ -249,12 +249,8 @@ impl ChainService {
         let cancel = CancellationToken::new();
         let public_data_plane =
             new_chain_public_data_plane(&db, &chain, &poi_policy, runtime_lease)?;
-        let (poi_submitter, poi_submitter_driver) = new_chain_poi_submitter(
-            &chain,
-            &poi_policy,
-            &public_data_plane,
-            poi_submission_scheduler,
-        );
+        let (poi_submitter, poi_submitter_driver) =
+            new_chain_poi_submitter(&chain, &poi_policy, poi_submission_scheduler);
         let amount_statistics = ChainAmountStatistics::for_chain(&chain);
         let service = Arc::new(Self {
             chain,
@@ -546,7 +542,6 @@ fn new_chain_public_data_plane(
 fn new_chain_poi_submitter(
     chain: &ChainConfig,
     poi_policy: &GlobalPoiPolicy,
-    public_data_plane: &ChainPublicDataPlane,
     poi_submission_scheduler: Arc<PoiSubmissionScheduler>,
 ) -> (ChainPoiSubmitterHandle, ChainPoiSubmitterDriver) {
     let poi_submission_routing = chain.poi_submission_routes.clone().map(|provider| {
@@ -560,7 +555,6 @@ fn new_chain_poi_submitter(
         chain.deployment.chain_id,
         poi_policy,
         &chain.http_client,
-        public_data_plane,
         poi_submission_routing,
     )
 }

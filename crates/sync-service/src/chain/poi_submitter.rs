@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use super::{ChainPublicDataPlane, EVM_CHAIN_TYPE};
+use super::EVM_CHAIN_TYPE;
 use crate::poi_submission::{
     PoiSubmissionAdmission, PoiSubmissionReservation, PoiSubmissionRouting,
 };
@@ -202,8 +202,7 @@ impl ChainPoiSubmitterHandle {
         }
     }
 
-    /// Spawns a driver for `chain_id` that sends through `transport` and
-    /// skips the corpus refresh.
+    /// Spawns a driver for `chain_id` that sends through `transport`.
     #[cfg(test)]
     pub(crate) fn spawn_for_test(
         chain_id: u64,
@@ -261,32 +260,20 @@ pub(super) struct ChainPoiSubmitterDriver {
 
 impl ChainPoiSubmitterDriver {
     /// Builds the chain's submitter over the proxied POI client wallets use,
-    /// or over per-transaction routes when `routing` is set. The corpus
-    /// refresh after a successful send runs only with indexed POI artifacts,
-    /// where a local corpus exists.
+    /// or over per-transaction routes when `routing` is set.
     pub(super) fn for_chain(
         chain_id: u64,
         poi_policy: &GlobalPoiPolicy,
         http_client: &reqwest::Client,
-        public_data_plane: &ChainPublicDataPlane,
         routing: Option<PoiSubmissionRouting>,
     ) -> (ChainPoiSubmitterHandle, Self) {
         let runtime = WalletPoiRuntime::from_policy(poi_policy, Some(http_client));
-        let refresh_plane = runtime
-            .is_indexed_artifacts()
-            .then(|| public_data_plane.clone());
-        Self::new(
-            chain_id,
-            Arc::new(runtime.public_client().clone()),
-            refresh_plane,
-            routing,
-        )
+        Self::new(chain_id, Arc::new(runtime.public_client().clone()), routing)
     }
 
     fn new(
         chain_id: u64,
         transport: Arc<dyn PendingOutputPoiSubmitter>,
-        public_data_plane: Option<ChainPublicDataPlane>,
         routing: Option<PoiSubmissionRouting>,
     ) -> (ChainPoiSubmitterHandle, Self) {
         let (commands_tx, commands) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -304,28 +291,25 @@ impl ChainPoiSubmitterDriver {
                 route_changes: routing.as_ref().map(|routing| routing.scheduler.changed()),
                 routing,
                 admission_retry_at: None,
-                public_data_plane,
                 pending,
                 entries: HashMap::new(),
                 queue: VecDeque::new(),
                 sends: JoinSet::new(),
                 running: HashMap::new(),
-                refresh: JoinSet::new(),
-                refresh_again: false,
                 next_attempt_id: 0,
             },
         };
         (handle, driver)
     }
 
-    /// Builds a driver for `chain_id` that sends through `transport` and
-    /// skips the corpus refresh, leaving the caller to spawn it.
+    /// Builds a driver for `chain_id` that sends through `transport`,
+    /// leaving the caller to spawn it.
     #[cfg(test)]
     pub(super) fn unspawned_for_test(
         chain_id: u64,
         transport: Arc<dyn PendingOutputPoiSubmitter>,
     ) -> (ChainPoiSubmitterHandle, Self) {
-        Self::new(chain_id, transport, None, None)
+        Self::new(chain_id, transport, None)
     }
 
     /// Number of commands waiting for the driver.
@@ -335,7 +319,7 @@ impl ChainPoiSubmitterDriver {
     }
 
     /// Spawns the driver. It stops at `cancel`, aborting and awaiting its
-    /// sends and corpus refresh before the returned task completes.
+    /// sends before the returned task completes.
     pub(super) fn spawn(self, cancel: CancellationToken) -> JoinHandle<()> {
         let Self {
             mut commands,
@@ -352,7 +336,6 @@ impl ChainPoiSubmitterDriver {
                         state.handle_command(command);
                     }
                     Some(joined) = state.sends.join_next_with_id() => state.finish_send(joined),
-                    Some(_) = state.refresh.join_next() => state.finish_refresh(),
                     () = route_released(state.route_changes.as_mut()) => {
                         state.start_queued_sends();
                     }
@@ -361,7 +344,6 @@ impl ChainPoiSubmitterDriver {
             }
             drop(commands);
             state.sends.shutdown().await;
-            state.refresh.shutdown().await;
         })
     }
 }
@@ -593,7 +575,6 @@ struct DriverState {
     route_changes: Option<watch::Receiver<()>>,
     /// When admission spacing ends after the scheduler deferred a send.
     admission_retry_at: Option<Instant>,
-    public_data_plane: Option<ChainPublicDataPlane>,
     pending: Arc<AtomicUsize>,
     entries: HashMap<FixedBytes<32>, Entry>,
     /// Queued attempts, by commitment and attempt id.
@@ -601,8 +582,6 @@ struct DriverState {
     sends: JoinSet<SendOutcome>,
     /// Commitment and attempt id of each spawned send.
     running: HashMap<tokio::task::Id, (FixedBytes<32>, u64)>,
-    refresh: JoinSet<()>,
-    refresh_again: bool,
     next_attempt_id: u64,
 }
 
@@ -1021,7 +1000,6 @@ impl DriverState {
                     placement.backoff = None;
                 }
                 debug!(chain_id = self.chain_id, "chain PPOI send accepted");
-                self.request_refresh();
                 return;
             }
             Some(Err(err)) => PendingOutputPoiHandoffFailure {
@@ -1089,37 +1067,6 @@ impl DriverState {
         // Also retries admission once its spacing ends.
         self.start_queued_sends();
         self.store_pending();
-    }
-
-    /// Starts one corpus refresh, or reruns it once the running one ends.
-    /// Driver shutdown aborts and awaits the running refresh.
-    fn request_refresh(&mut self) {
-        let Some(public_data_plane) = self.public_data_plane.clone() else {
-            return;
-        };
-        if !self.refresh.is_empty() {
-            self.refresh_again = true;
-            return;
-        }
-        let chain_id = self.chain_id;
-        self.refresh.spawn(async move {
-            let Ok(retry) = public_data_plane
-                .retry_poi_artifact_cache_events(chain_id)
-                .await
-            else {
-                debug!(chain_id, "chain PPOI corpus refresh admission skipped");
-                return;
-            };
-            if retry.wait().await.is_err() {
-                debug!(chain_id, "chain PPOI corpus refresh failed");
-            }
-        });
-    }
-
-    fn finish_refresh(&mut self) {
-        if std::mem::take(&mut self.refresh_again) {
-            self.request_refresh();
-        }
     }
 }
 
@@ -1279,7 +1226,6 @@ mod tests {
             let (handle, driver) = ChainPoiSubmitterDriver::new(
                 CHAIN_ID,
                 Arc::clone(&transport) as Arc<dyn PendingOutputPoiSubmitter>,
-                None,
                 seed.map(|seed| routes.routing(seeded_scheduler(seed))),
             );
             Self {

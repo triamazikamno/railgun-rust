@@ -41,7 +41,7 @@ use coordinator::spawn_chain_poi_cache_coordinator;
 #[cfg(test)]
 use coordinator::{
     ActivePoiCacheAttempt, cancel_active_attempt, drop_completed_attempt,
-    publish_active_attempt_progress, replacement_poi_cache_scope,
+    publish_active_attempt_progress,
 };
 #[cfg(test)]
 use install::{
@@ -55,12 +55,9 @@ use progress::{
 };
 #[cfg(test)]
 use schedule::{
-    POI_CACHE_BLOCKED_ACTIVE_INTERVAL, POI_CACHE_BLOCKED_IDLE_INTERVAL,
-    POI_CACHE_EVENT_ACTIVE_INTERVAL, POI_CACHE_EVENT_IDLE_INTERVAL,
-    POI_CACHE_FAILURE_RETRY_INTERVAL, PoiCacheMaintenanceSchedule, apply_poi_cache_demand_update,
-    effective_poi_cache_scope,
+    POI_CACHE_BLOCKED_INTERVAL, POI_CACHE_EVENT_INTERVAL, POI_CACHE_FAILURE_RETRY_INTERVAL,
+    PoiCacheMaintenanceSchedule, PoiCacheSyncScope, effective_poi_cache_scope,
 };
-use schedule::{PoiCacheDemand, PoiCacheSyncScope, poi_cache_demand};
 #[cfg(test)]
 use source_health::{
     PoiListSourceOutcome, PoiRpcAttemptOutcome, PoiSourceHealth, record_list_source_outcomes,
@@ -124,12 +121,7 @@ struct ChainPoiCacheHandle {
 }
 
 enum ChainPoiCacheCommand {
-    UpdateDemand {
-        actor_id: u64,
-        demand: PoiCacheDemand,
-    },
     Retry {
-        scope: PoiCacheSyncScope,
         admission: oneshot::Sender<Result<PoiCacheRetryHandle, PoiCacheServiceError>>,
     },
     QuiesceForPublicCacheReset {
@@ -308,23 +300,6 @@ impl PoiCacheService {
         &self,
         chain_id: u64,
     ) -> Result<PoiCacheRetryHandle, PoiCacheServiceError> {
-        self.retry_chain_with_scope(chain_id, PoiCacheSyncScope::FULL)
-            .await
-    }
-
-    pub(crate) async fn retry_chain_events(
-        &self,
-        chain_id: u64,
-    ) -> Result<PoiCacheRetryHandle, PoiCacheServiceError> {
-        self.retry_chain_with_scope(chain_id, PoiCacheSyncScope::EVENTS)
-            .await
-    }
-
-    async fn retry_chain_with_scope(
-        &self,
-        chain_id: u64,
-        scope: PoiCacheSyncScope,
-    ) -> Result<PoiCacheRetryHandle, PoiCacheServiceError> {
         self.ensure_chain_id(chain_id)?;
         match self.local_caches(chain_id).await {
             Ok(Some(_)) => {}
@@ -344,7 +319,7 @@ impl PoiCacheService {
         let (admission, admitted) = oneshot::channel();
         if handle
             .command_tx
-            .send(ChainPoiCacheCommand::Retry { scope, admission })
+            .send(ChainPoiCacheCommand::Retry { admission })
             .await
             .is_err()
         {
@@ -358,36 +333,6 @@ impl PoiCacheService {
             self.remove_chain_handle(&handle).await;
             Err(PoiCacheServiceError::CoordinatorStopped)
         }
-    }
-
-    pub(crate) async fn update_wallet_demand(
-        &self,
-        actor_id: u64,
-        observation: &crate::types::WalletObservation,
-    ) {
-        let demand = poi_cache_demand(observation, &self.active_list_keys);
-        let handle = self.coordinator.lock().await.as_ref().cloned();
-        let Some(handle) = handle else {
-            return;
-        };
-        let _ = handle
-            .command_tx
-            .send(ChainPoiCacheCommand::UpdateDemand { actor_id, demand })
-            .await;
-    }
-
-    pub(crate) async fn clear_wallet_demand(&self, actor_id: u64) {
-        let handle = self.coordinator.lock().await.as_ref().cloned();
-        let Some(handle) = handle else {
-            return;
-        };
-        let _ = handle
-            .command_tx
-            .send(ChainPoiCacheCommand::UpdateDemand {
-                actor_id,
-                demand: PoiCacheDemand::default(),
-            })
-            .await;
     }
 
     pub(crate) async fn local_caches(

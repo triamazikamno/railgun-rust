@@ -521,6 +521,49 @@ async fn sync_collects_complete_paginated_blocked_shield_snapshot() {
 }
 
 #[tokio::test]
+async fn journal_sync_fetches_blocked_shield_suffix_and_journals_merged_list() {
+    let held = FixedBytes::from([0x51; 32]);
+    let appended = FixedBytes::from([0x52; 32]);
+    let mut base = PoiCache::new(identity());
+    base.apply_blocked_shields(&[blocked(held)])
+        .expect("seed synced blocked list");
+    let mock = spawn_json_rpc(vec![
+        json_rpc_result(&json!([blocked(appended)])),
+        json_rpc_result(&json!([])),
+    ]);
+    let client = PoiRpcClient::new(mock.url.clone());
+
+    let (cache, result) = base
+        .sync_blocked_shields_with_journal(&client)
+        .await
+        .expect("sync blocked-shield suffix");
+
+    assert_eq!(request_json(&mock)["params"]["startIndex"], 1);
+    assert_eq!(cache.status(&held), PoiStatus::ShieldBlocked);
+    assert_eq!(cache.status(&appended), PoiStatus::ShieldBlocked);
+    let mut replayed = PoiCache::new(identity());
+    replayed
+        .replace_blocked_shields(
+            result
+                .blocked_shields
+                .as_deref()
+                .expect("changed blocked list is journaled"),
+        )
+        .expect("replay journaled blocked list");
+    assert!(replayed.blocked_shields_match(&cache));
+
+    let (polled, result) = cache
+        .clone()
+        .sync_blocked_shields_with_journal(&client)
+        .await
+        .expect("poll empty blocked-shield suffix");
+
+    assert_eq!(request_json(&mock)["params"]["startIndex"], 2);
+    assert!(result.blocked_shields.is_none());
+    assert!(polled.blocked_shields_match(&cache));
+}
+
+#[tokio::test]
 async fn captured_journal_delta_replays_to_the_public_rpc_candidate() {
     let commitment_0 = FixedBytes::from([0x24; 32]);
     let commitment_1 = FixedBytes::from([0x35; 32]);

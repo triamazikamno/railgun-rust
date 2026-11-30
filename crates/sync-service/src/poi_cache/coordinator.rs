@@ -34,10 +34,7 @@ use super::progress::{
     publish_chain_poi_cache_ready_and_acknowledge_initialization,
     send_poi_artifact_cache_progress_for_generation, single_list_event_index,
 };
-use super::schedule::{
-    PoiCacheMaintenanceSchedule, PoiCacheSyncScope, apply_poi_cache_demand_update,
-    effective_poi_cache_scope,
-};
+use super::schedule::{PoiCacheMaintenanceSchedule, PoiCacheSyncScope, effective_poi_cache_scope};
 use super::source_health::{
     PoiListAttemptPlan, PoiSourceHealth, record_list_source_outcomes, source_health_for_lists,
 };
@@ -45,19 +42,6 @@ use super::{
     ChainPoiCacheCommand, ChainPoiCacheCoordinator, ChainPoiCacheJobEvent, PoiCacheRetryHandle,
     PoiCacheServiceError,
 };
-
-pub(super) fn replacement_poi_cache_scope(
-    requested: PoiCacheSyncScope,
-    active: Option<&ActivePoiCacheAttempt>,
-) -> PoiCacheSyncScope {
-    requested.union(active.map_or(
-        PoiCacheSyncScope {
-            events: false,
-            blocked_shields: false,
-        },
-        |attempt| attempt.scope,
-    ))
-}
 
 pub(super) struct ActivePoiCacheAttempt {
     pub(super) id: PoiArtifactCacheAttemptId,
@@ -306,16 +290,8 @@ impl ChainPoiCacheCoordinatorLoop {
 
     async fn handle_command(&mut self, command: ChainPoiCacheCommand) {
         match command {
-            ChainPoiCacheCommand::UpdateDemand { actor_id, demand } => {
-                let _ = apply_poi_cache_demand_update(
-                    &mut self.maintenance,
-                    actor_id,
-                    demand,
-                    TokioInstant::now(),
-                );
-            }
-            ChainPoiCacheCommand::Retry { scope, admission } => {
-                self.admit_retry(scope, admission).await;
+            ChainPoiCacheCommand::Retry { admission } => {
+                self.admit_retry(admission).await;
             }
             ChainPoiCacheCommand::QuiesceForPublicCacheReset { lease, response } => {
                 self.public_cache_reset = Some(lease);
@@ -328,10 +304,9 @@ impl ChainPoiCacheCoordinatorLoop {
         }
     }
 
-    /// Replaces the active attempt with a retry over `scope` and answers its admission.
+    /// Replaces the active attempt with a full retry and answers its admission.
     async fn admit_retry(
         &mut self,
-        scope: PoiCacheSyncScope,
         admission: oneshot::Sender<Result<PoiCacheRetryHandle, PoiCacheServiceError>>,
     ) {
         clear_released_public_cache_reset(&mut self.public_cache_reset);
@@ -346,13 +321,12 @@ impl ChainPoiCacheCoordinatorLoop {
             let _ = admission.send(Err(PoiCacheServiceError::CorpusResetInProgress));
             return;
         }
-        let replacement_scope = replacement_poi_cache_scope(scope, self.active.as_ref());
         cancel_active_attempt(&mut self.active, |attempt_id| {
             PoiCacheServiceError::AttemptSuperseded { attempt_id }
         });
         let (completion, completed) = oneshot::channel();
         match self
-            .start_attempt(replacement_scope, Some(completion))
+            .start_attempt(PoiCacheSyncScope::FULL, Some(completion))
             .await
         {
             Ok(attempt_id) => {
@@ -377,7 +351,7 @@ impl ChainPoiCacheCoordinatorLoop {
             }
             Err(error) => {
                 self.maintenance
-                    .record_failure(replacement_scope, TokioInstant::now());
+                    .record_failure(PoiCacheSyncScope::FULL, TokioInstant::now());
                 let _ = admission.send(Err(error));
             }
         }
@@ -409,6 +383,14 @@ impl ChainPoiCacheCoordinatorLoop {
         } else {
             self.maintenance
                 .record_failure(attempt_scope, TokioInstant::now());
+        }
+        // An artifact can predate recent blocks; the next attempt catches up over RPC.
+        if attempt_result.is_ok()
+            && source_outcomes
+                .iter()
+                .any(|outcome| outcome.artifact_succeeded)
+        {
+            self.maintenance.make_due(TokioInstant::now());
         }
         if let Some(response) = drop_completed_attempt(finished) {
             let publication = self

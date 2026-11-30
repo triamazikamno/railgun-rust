@@ -1,20 +1,17 @@
 use super::{
     ActivePoiCacheAttempt, ChainPoiCacheCommand, ChainPoiCacheCoordinator, EVM_CHAIN_TYPE,
-    POI_CACHE_BLOCKED_ACTIVE_INTERVAL, POI_CACHE_BLOCKED_IDLE_INTERVAL,
-    POI_CACHE_EVENT_ACTIVE_INTERVAL, POI_CACHE_EVENT_IDLE_INTERVAL,
-    POI_CACHE_FAILURE_RETRY_INTERVAL, PersistedPoiArtifactCache, PoiCacheCandidateJob,
-    PoiCacheDemand, PoiCacheMaintenanceSchedule, PoiCacheService, PoiCacheServiceError,
-    PoiCacheServiceRuntime, PoiCacheSyncScope, PoiCorpusCompactionLane, PoiCorpusCompactionRequest,
-    PoiListSourceOutcome, PoiRpcAttemptOutcome, PoiSourceHealth, PreparedPoiCacheBatch,
-    PreparedPoiCacheCandidate, PreparedPoiCachePersistence, PreparedPublicRpcPersistence,
-    StagedPoiCacheCandidate, apply_poi_cache_demand_update, apply_staged_poi_cache_batch,
+    POI_CACHE_BLOCKED_INTERVAL, POI_CACHE_EVENT_INTERVAL, POI_CACHE_FAILURE_RETRY_INTERVAL,
+    PersistedPoiArtifactCache, PoiCacheCandidateJob, PoiCacheMaintenanceSchedule, PoiCacheService,
+    PoiCacheServiceError, PoiCacheServiceRuntime, PoiCacheSyncScope, PoiCorpusCompactionLane,
+    PoiCorpusCompactionRequest, PoiListSourceOutcome, PoiRpcAttemptOutcome, PoiSourceHealth,
+    PreparedPoiCacheBatch, PreparedPoiCacheCandidate, PreparedPoiCachePersistence,
+    PreparedPublicRpcPersistence, StagedPoiCacheCandidate, apply_staged_poi_cache_batch,
     cancel_active_attempt, cancel_poi_corpus_compaction_lane, chain_poi_cache_list_progress,
     drop_completed_attempt, effective_poi_cache_scope, enqueue_poi_corpus_compactions,
     finish_chain_poi_cache_attempt, install_cache_if_not_behind, new_poi_artifact_cache_progress,
-    poi_cache_demand, poi_cache_error_diagnostic, produce_chain_poi_cache_candidates,
-    public_rpc_candidate_cache, publish_active_attempt_progress,
-    publish_chain_poi_cache_ready_and_acknowledge_initialization, record_list_source_outcomes,
-    replacement_poi_cache_scope, run_background_poi_corpus_compaction, single_list_event_index,
+    poi_cache_error_diagnostic, produce_chain_poi_cache_candidates, public_rpc_candidate_cache,
+    publish_active_attempt_progress, publish_chain_poi_cache_ready_and_acknowledge_initialization,
+    record_list_source_outcomes, run_background_poi_corpus_compaction, single_list_event_index,
     source_health_for_lists, stage_poi_cache_candidate, start_next_poi_corpus_compaction,
     validate_artifact_manifest_sequences, wait_for_active_poi_corpus_compaction,
 };
@@ -28,8 +25,7 @@ use crate::types::PoiCorpusRevision;
 use crate::types::{
     LocalPoiCaches, PoiArtifactCacheAttemptId, PoiArtifactCacheFailureKind,
     PoiArtifactCacheGraphProgress, PoiArtifactCachePhase, PoiArtifactCacheProgress,
-    PoiArtifactManifestSource, PoiArtifactSourceConfig, WalletCurrentSnapshot, WalletObservation,
-    WalletPendingOverlay, WalletPpoiWorkflowStatus, WalletReadiness, WalletViewState,
+    PoiArtifactManifestSource, PoiArtifactSourceConfig,
 };
 use crate::wallet::test_support::{LivePoiTailError, live_tail_candidate_cache};
 use alloy::primitives::{FixedBytes, U256};
@@ -48,7 +44,7 @@ use poi::poi::{
     BlockedShield, PoiEventType, PoiRpcClient, PoiSyncedListEvent, SignedPoiEvent,
     default_active_poi_list_key,
 };
-use railgun_wallet::{Note, PoiStatus, Utxo, UtxoCommitmentKind, UtxoSource, WalletUtxo};
+use railgun_wallet::PoiStatus;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -84,82 +80,32 @@ fn v4_candidate_batch_requires_one_global_manifest_sequence() {
 }
 
 #[test]
-fn maintenance_schedule_uses_demand_intervals_and_last_success() {
+fn maintenance_schedule_uses_fixed_scope_intervals() {
     let now = TokioInstant::now();
     let mut schedule = PoiCacheMaintenanceSchedule::new(now);
     assert_eq!(schedule.due_scope(now), Some(PoiCacheSyncScope::FULL));
-    assert_eq!(
-        PoiCacheSyncScope::EVENTS.union(PoiCacheSyncScope::BLOCKED_SHIELDS),
-        PoiCacheSyncScope::FULL
-    );
 
     schedule.record_success(PoiCacheSyncScope::FULL, now);
-    schedule.update_demand(
-        PoiCacheDemand {
-            events: true,
-            blocked_shields: true,
-        },
-        now + Duration::from_secs(1),
-    );
-    assert_eq!(
-        schedule.due_scope(now + Duration::from_secs(1)),
-        Some(PoiCacheSyncScope::FULL)
-    );
-
-    let active_success = now + Duration::from_secs(2);
-    schedule.record_success(PoiCacheSyncScope::FULL, active_success);
-    assert_eq!(
-        schedule.event_deadline,
-        active_success + POI_CACHE_EVENT_ACTIVE_INTERVAL
-    );
+    assert_eq!(schedule.event_deadline, now + POI_CACHE_EVENT_INTERVAL);
     assert_eq!(
         schedule.blocked_shields_deadline,
-        active_success + POI_CACHE_BLOCKED_ACTIVE_INTERVAL
+        now + POI_CACHE_BLOCKED_INTERVAL
     );
 
-    schedule.update_demand(PoiCacheDemand::default(), now + Duration::from_secs(3));
-    assert_eq!(
-        schedule.event_deadline,
-        active_success + POI_CACHE_EVENT_IDLE_INTERVAL
-    );
-    assert_eq!(
-        schedule.blocked_shields_deadline,
-        active_success + POI_CACHE_BLOCKED_IDLE_INTERVAL
-    );
-
-    let failed_at = active_success + Duration::from_secs(4);
+    let failed_at = now + Duration::from_secs(1);
     schedule.record_failure(PoiCacheSyncScope::BLOCKED_SHIELDS, failed_at);
     assert_eq!(
         schedule.blocked_shields_deadline,
         failed_at + POI_CACHE_FAILURE_RETRY_INTERVAL
     );
-}
+    assert_eq!(schedule.event_deadline, now + POI_CACHE_EVENT_INTERVAL);
 
-#[test]
-fn demand_activation_is_immediate_and_identity_fenced() {
-    let now = TokioInstant::now();
-    let mut schedule = PoiCacheMaintenanceSchedule::new(now);
-    schedule.record_success(PoiCacheSyncScope::FULL, now);
-    assert!(apply_poi_cache_demand_update(
-        &mut schedule,
-        2,
-        PoiCacheDemand {
-            events: true,
-            blocked_shields: false,
-        },
-        now + Duration::from_secs(1),
-    ));
+    let artifact_installed_at = now + Duration::from_secs(2);
+    schedule.make_due(artifact_installed_at);
     assert_eq!(
-        schedule.due_scope(now + Duration::from_secs(1)),
-        Some(PoiCacheSyncScope::EVENTS)
+        schedule.due_scope(artifact_installed_at),
+        Some(PoiCacheSyncScope::FULL)
     );
-    assert!(!apply_poi_cache_demand_update(
-        &mut schedule,
-        1,
-        PoiCacheDemand::default(),
-        now + Duration::from_secs(2),
-    ));
-    assert!(schedule.demand.events);
 }
 
 #[test]
@@ -205,103 +151,6 @@ fn event_scope_requires_initialized_blocked_shield_snapshots() {
             &[list_key],
         ),
         PoiCacheSyncScope::BLOCKED_SHIELDS
-    );
-}
-
-#[test]
-fn event_retry_replaces_active_full_scope_without_dropping_blocked_work() {
-    let active = ActivePoiCacheAttempt {
-        id: attempt_id(1),
-        generation: 0,
-        scope: PoiCacheSyncScope::FULL,
-        cancel: CancellationToken::new(),
-        job: Box::pin(std::future::pending()),
-        retry_completion: None,
-    };
-
-    assert_eq!(
-        replacement_poi_cache_scope(PoiCacheSyncScope::EVENTS, Some(&active)),
-        PoiCacheSyncScope::FULL
-    );
-    assert_eq!(
-        replacement_poi_cache_scope(PoiCacheSyncScope::EVENTS, None),
-        PoiCacheSyncScope::EVENTS
-    );
-}
-
-#[test]
-fn demand_derivation_uses_unspent_current_and_pending_utxos() {
-    let list_key = FixedBytes::from([0x11; 32]);
-    let mut transact = demand_utxo(1, UtxoCommitmentKind::Transact);
-    transact
-        .utxo
-        .poi
-        .statuses
-        .insert(list_key, PoiStatus::Missing);
-    let mut shield = demand_utxo(2, UtxoCommitmentKind::Shield);
-    shield
-        .utxo
-        .poi
-        .statuses
-        .insert(list_key, PoiStatus::Unknown);
-    let mut spent = demand_utxo(3, UtxoCommitmentKind::Shield);
-    spent.spent = Some(UtxoSource {
-        tx_hash: FixedBytes::from([0x33; 32]),
-        block_number: 3,
-        block_timestamp: 3,
-    });
-    let pending = demand_utxo(4, UtxoCommitmentKind::Transact);
-
-    let demand = poi_cache_demand(
-        &demand_observation(
-            vec![transact, shield, spent],
-            WalletPendingOverlay {
-                new_utxos: vec![pending],
-                ..WalletPendingOverlay::default()
-            },
-            WalletPpoiWorkflowStatus::default(),
-        ),
-        &[list_key],
-    );
-    assert_eq!(
-        demand,
-        PoiCacheDemand {
-            events: true,
-            blocked_shields: true,
-        }
-    );
-
-    let workflow = poi_cache_demand(
-        &demand_observation(
-            Vec::new(),
-            WalletPendingOverlay::default(),
-            WalletPpoiWorkflowStatus {
-                awaiting_poi_data: 1,
-                awaiting_validation: 1,
-                ..WalletPpoiWorkflowStatus::default()
-            },
-        ),
-        &[list_key],
-    );
-    assert_eq!(
-        workflow,
-        PoiCacheDemand {
-            events: true,
-            blocked_shields: false,
-        }
-    );
-
-    let reset = WalletObservation::new(
-        WalletViewState::ResetPending {
-            intent_id: 1,
-            from_block: 2,
-            reset_generation: 3,
-        },
-        WalletReadiness::Syncing,
-    );
-    assert_eq!(
-        poi_cache_demand(&reset, &[list_key]),
-        PoiCacheDemand::default()
     );
 }
 
@@ -913,37 +762,6 @@ fn cache_with_events(identity: PoiCacheIdentity, events: &[SnapshotEvent]) -> Po
         .expect("apply cache events");
     cache.accept_current_roots();
     cache
-}
-
-fn demand_utxo(position: u64, kind: UtxoCommitmentKind) -> WalletUtxo {
-    WalletUtxo::new(Utxo::new(
-        Note {
-            token_hash: U256::from(1),
-            value: U256::from(10),
-            random: [0; 16],
-            npk: U256::from(2),
-        },
-        0,
-        position,
-        UtxoSource {
-            tx_hash: FixedBytes::from([position as u8; 32]),
-            block_number: position,
-            block_timestamp: position,
-        },
-        kind,
-    ))
-}
-
-fn demand_observation(
-    utxos: Vec<WalletUtxo>,
-    overlay: WalletPendingOverlay,
-    workflow: WalletPpoiWorkflowStatus,
-) -> WalletObservation {
-    WalletObservation::with_ppoi_workflow_status(
-        WalletViewState::Current(WalletCurrentSnapshot::new(0, 0, 0, utxos, overlay)),
-        WalletReadiness::Ready,
-        workflow,
-    )
 }
 
 fn persisted_public_rpc_journal_with_delta_count(
@@ -1595,10 +1413,9 @@ async fn retry_response_closure_removes_dead_chain_handle() {
     let (initialized_tx, initialized_rx) = tokio::sync::watch::channel(true);
     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
     let coordinator = tokio::spawn(async move {
-        let Some(ChainPoiCacheCommand::Retry { scope, admission }) = command_rx.recv().await else {
+        let Some(ChainPoiCacheCommand::Retry { admission }) = command_rx.recv().await else {
             panic!("expected retry command");
         };
-        assert_eq!(scope, PoiCacheSyncScope::FULL);
         drop(admission);
         drop(initialized_tx);
         drop(stopped_tx);
@@ -1614,61 +1431,6 @@ async fn retry_response_closure_removes_dead_chain_handle() {
         Err(PoiCacheServiceError::CoordinatorStopped)
     ));
     assert!(service.coordinator.lock().await.is_none());
-    coordinator.await.expect("coordinator task");
-
-    service.shutdown().await;
-    drop(service);
-    drop(db);
-    fs::remove_dir_all(root_dir).expect("remove temp db dir");
-}
-
-#[tokio::test]
-async fn retry_scope_wrappers_route_full_and_event_commands() {
-    let root_dir = temp_db_root();
-    fs::create_dir_all(&root_dir).expect("create temp db root");
-    let db = Arc::new(
-        DbStore::open(DbConfig {
-            root_dir: root_dir.clone(),
-        })
-        .expect("open temp db"),
-    );
-    let service = PoiCacheService::new(Arc::clone(&db), artifact_config(), None)
-        .expect("initialize POI cache service");
-    let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(2);
-    let (initialized_tx, initialized_rx) = tokio::sync::watch::channel(true);
-    let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
-    let coordinator = tokio::spawn(async move {
-        for expected_scope in [PoiCacheSyncScope::FULL, PoiCacheSyncScope::EVENTS] {
-            let Some(ChainPoiCacheCommand::Retry { scope, admission }) = command_rx.recv().await
-            else {
-                panic!("expected retry command");
-            };
-            assert_eq!(scope, expected_scope);
-            assert!(
-                admission
-                    .send(Err(PoiCacheServiceError::Refresh {
-                        reason: "test scope routing".to_string(),
-                    }))
-                    .is_ok()
-            );
-        }
-        drop(initialized_tx);
-        drop(stopped_tx);
-    });
-    *service.coordinator.lock().await = Some(super::ChainPoiCacheHandle {
-        command_tx,
-        initialized_rx,
-        stopped_rx,
-    });
-
-    assert!(matches!(
-        service.retry_chain(1).await,
-        Err(PoiCacheServiceError::Refresh { .. })
-    ));
-    assert!(matches!(
-        service.retry_chain_events(1).await,
-        Err(PoiCacheServiceError::Refresh { .. })
-    ));
     coordinator.await.expect("coordinator task");
 
     service.shutdown().await;
@@ -3128,10 +2890,7 @@ async fn admitted_retries_have_distinct_correlated_attempt_ids() {
         .recv_timeout(Duration::from_secs(10))
         .expect("first retry reached network");
 
-    let second = service
-        .retry_chain_events(1)
-        .await
-        .expect("admit event-only retry");
+    let second = service.retry_chain(1).await.expect("admit second retry");
     let second_id = second.attempt_id();
     assert!(second_id > first_id);
     assert_eq!(service.progress_rx().borrow()[&1].attempt_id, second_id);

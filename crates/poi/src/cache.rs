@@ -1022,6 +1022,7 @@ impl PoiCache {
                 leaf_page_size,
                 max_event_pages,
                 PoiCacheSyncScope::Full,
+                false,
             )
             .await?;
         *self = candidate;
@@ -1042,6 +1043,7 @@ impl PoiCache {
                 leaf_page_size,
                 max_event_pages,
                 PoiCacheSyncScope::Full,
+                true,
             )
             .await?;
         Ok((self, result))
@@ -1061,6 +1063,7 @@ impl PoiCache {
                 leaf_page_size,
                 max_event_pages,
                 PoiCacheSyncScope::Events,
+                true,
             )
             .await?;
         Ok((self, result))
@@ -1077,11 +1080,15 @@ impl PoiCache {
                 POI_MERKLETREE_LEAVES_PAGE_SIZE,
                 usize::MAX,
                 PoiCacheSyncScope::BlockedShields,
+                true,
             )
             .await?;
         Ok((self, result))
     }
 
+    /// With `incremental_blocked_shields`, a synced blocked-shield list is
+    /// extended from its length instead of downloaded again. Only callers
+    /// whose list is a prefix of the node's append-only list may set it.
     async fn sync_bounded_candidate(
         &mut self,
         client: &PoiRpcClient,
@@ -1089,6 +1096,7 @@ impl PoiCache {
         leaf_page_size: u64,
         max_event_pages: usize,
         scope: PoiCacheSyncScope,
+        incremental_blocked_shields: bool,
     ) -> Result<PoiCacheJournalSyncResult, PoiCacheError> {
         if scope.sync_events()
             && (event_page_size == 0 || leaf_page_size == 0 || max_event_pages == 0)
@@ -1277,53 +1285,26 @@ impl PoiCache {
             return Err(PoiCacheError::MissingEventLeaf { index });
         }
 
-        let (blocked_shields, blocked_shields_changed) = if scope.sync_blocked_shields() {
+        let blocked_shields_changed = if scope.sync_blocked_shields() {
             let blocked_started = Instant::now();
             let previous_blocked_shields_synced = self.snapshot.progress.blocked_shields_synced;
             let previous_blocked_shields =
                 self.snapshot.blocked_shields_by_blinded_commitment.clone();
-            let requested_blocked_shield_count =
-                usize::try_from(POI_BLOCKED_SHIELDS_PAGE_SIZE).unwrap_or(usize::MAX);
-            let mut blocked_shields = Vec::new();
-            let mut blocked_start_index = 0_u64;
-            loop {
-                let blocked_end_index = blocked_start_index
-                    .checked_add(POI_BLOCKED_SHIELDS_PAGE_SIZE)
-                    .ok_or(PoiCacheError::RangeOverflow)?;
-                let page = client
-                    .blocked_shields(
-                        &self.snapshot.identity.txid_version,
-                        self.snapshot.identity.chain_type,
-                        self.snapshot.identity.chain_id,
-                        &self.snapshot.identity.list_key,
-                        blocked_start_index,
-                        blocked_end_index,
-                    )
-                    .await?;
-                if page.len() > requested_blocked_shield_count {
-                    return Err(PoiCacheError::BlockedShieldPageTooLarge {
-                        start_index: blocked_start_index,
-                        end_index: blocked_end_index,
-                        requested: POI_BLOCKED_SHIELDS_PAGE_SIZE,
-                        actual: page.len(),
-                    });
-                }
-                if blocked_shields.len().saturating_add(page.len()) > POI_BLOCKED_SHIELDS_LIMIT {
-                    return Err(PoiCacheError::BlockedShieldLimitExceeded {
-                        limit: POI_BLOCKED_SHIELDS_LIMIT,
-                    });
-                }
-                for blocked_shield in &page {
-                    verify_blocked_shield(blocked_shield, &self.snapshot.identity.list_key.0)?;
-                }
-                let returned = page.len();
-                blocked_shields.extend(page);
-                if returned < requested_blocked_shield_count {
-                    break;
-                }
-                blocked_start_index = blocked_end_index;
-            }
-            outcome.blocked_shields = self.replace_blocked_shields(&blocked_shields)?;
+            // The node's list is append-only, so a synced list holds its first entries.
+            let held_blocked_shields =
+                if incremental_blocked_shields && previous_blocked_shields_synced {
+                    previous_blocked_shields.len()
+                } else {
+                    0
+                };
+            let blocked_shields = self
+                .fetch_blocked_shields(client, held_blocked_shields)
+                .await?;
+            outcome.blocked_shields = if held_blocked_shields == 0 {
+                self.replace_blocked_shields(&blocked_shields)?
+            } else {
+                self.apply_blocked_shields(&blocked_shields)?
+            };
             let changed = (!previous_blocked_shields_synced
                 && (scope == PoiCacheSyncScope::BlockedShields
                     || self.snapshot.progress.next_event_index > 0))
@@ -1331,14 +1312,15 @@ impl PoiCache {
             debug!(
                 chain_id = self.snapshot.identity.chain_id,
                 list_key = %hex::encode(self.snapshot.identity.list_key),
+                start_index = held_blocked_shields,
                 returned = blocked_shields.len(),
                 applied = outcome.blocked_shields,
                 elapsed_ms = blocked_started.elapsed().as_millis(),
                 "local POI blocked shields synced"
             );
-            (Some(blocked_shields), changed)
+            changed
         } else {
-            (None, false)
+            false
         };
         outcome.changed = outcome.events > 0 || outcome.leaves > 0 || blocked_shields_changed;
 
@@ -1365,8 +1347,63 @@ impl PoiCache {
                 events: journal_events,
                 leaves: journal_leaves,
             },
-            blocked_shields: blocked_shields.filter(|_| blocked_shields_changed),
+            // Replay replaces the whole set, so carry the merged list, never a suffix.
+            blocked_shields: blocked_shields_changed.then(|| self.blocked_shields_snapshot()),
         })
+    }
+
+    /// Fetches and verifies the node's blocked shields from index `held`
+    /// through the first short page, counting `held` toward the limit.
+    async fn fetch_blocked_shields(
+        &self,
+        client: &PoiRpcClient,
+        held: usize,
+    ) -> Result<Vec<BlockedShield>, PoiCacheError> {
+        let requested_blocked_shield_count =
+            usize::try_from(POI_BLOCKED_SHIELDS_PAGE_SIZE).unwrap_or(usize::MAX);
+        let mut blocked_shields = Vec::new();
+        let mut blocked_start_index = held as u64;
+        loop {
+            let blocked_end_index = blocked_start_index
+                .checked_add(POI_BLOCKED_SHIELDS_PAGE_SIZE)
+                .ok_or(PoiCacheError::RangeOverflow)?;
+            let page = client
+                .blocked_shields(
+                    &self.snapshot.identity.txid_version,
+                    self.snapshot.identity.chain_type,
+                    self.snapshot.identity.chain_id,
+                    &self.snapshot.identity.list_key,
+                    blocked_start_index,
+                    blocked_end_index,
+                )
+                .await?;
+            if page.len() > requested_blocked_shield_count {
+                return Err(PoiCacheError::BlockedShieldPageTooLarge {
+                    start_index: blocked_start_index,
+                    end_index: blocked_end_index,
+                    requested: POI_BLOCKED_SHIELDS_PAGE_SIZE,
+                    actual: page.len(),
+                });
+            }
+            if held
+                .saturating_add(blocked_shields.len())
+                .saturating_add(page.len())
+                > POI_BLOCKED_SHIELDS_LIMIT
+            {
+                return Err(PoiCacheError::BlockedShieldLimitExceeded {
+                    limit: POI_BLOCKED_SHIELDS_LIMIT,
+                });
+            }
+            for blocked_shield in &page {
+                verify_blocked_shield(blocked_shield, &self.snapshot.identity.list_key.0)?;
+            }
+            let returned = page.len();
+            blocked_shields.extend(page);
+            if returned < requested_blocked_shield_count {
+                return Ok(blocked_shields);
+            }
+            blocked_start_index = blocked_end_index;
+        }
     }
 
     pub async fn validate_roots(&mut self, client: &PoiRpcClient) -> Result<bool, PoiCacheError> {
