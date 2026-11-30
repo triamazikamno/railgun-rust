@@ -39,7 +39,7 @@ pub struct Body {
     pub railgun_address: railgun::Address,
     pub available_wallets: u32,
     pub version: String,
-    #[serde(with = "relay_adapt")]
+    #[serde(default, with = "relay_adapt")]
     pub relay_adapt: Option<Address>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_adapt_7702: Option<Address>,
@@ -50,8 +50,8 @@ pub struct Body {
     pub identifier: Option<String>,
 }
 
-/// Broadcasters announce "no relay adapt" as `""` or the zero address, and
-/// Alloy's `Address` deserializer rejects `""`. `None` is written as the zero
+/// Broadcasters announce "no relay adapt" as a missing field, `null`, `""` or the
+/// zero address, and Alloy's `Address` deserializer rejects `""`. `None` is written as the zero
 /// address so builds that still require an address accept our announcements.
 mod relay_adapt {
     use super::serde_helpers::checksum_address;
@@ -70,10 +70,9 @@ mod relay_adapt {
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        if s.is_empty() {
+        let Some(s) = Option::<String>::deserialize(deserializer)?.filter(|s| !s.is_empty()) else {
             return Ok(None);
-        }
+        };
         let address: Address = s.parse().map_err(serde::de::Error::custom)?;
         Ok((!address.is_zero()).then_some(address))
     }
@@ -164,6 +163,13 @@ mod tests {
         let wire = r#"{"fees":{"0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c":"0xff59ee833b30000"},"feeExpiration":1795270342905,"feesID":"61cc703d6340a153dc6d5089c2a75ceae4eb75d92cc346f232931c03d8d266fd","railgunAddress":"0zk1qy08nqrftxezyxdegx6ca055tr65f2hf3u24j9urx04e5fnzepv6nrv7j6fe3z53luvr6qkgtjukzmkcp856gs5a6wzdd3pnesr9r6ljvym9l3a4fcepgkvek3f","identifier":"ophis-56","availableWallets":1,"version":"8.0.0","relayAdapt":"0xF82d00fC51F730F42A00F85E74895a2849ffF2Dd","relayAdapt7702":"0xa2BFd382c54bb33DF6A13f21acd8770dc1e67D4D","requiredPOIListKeys":[],"reliability":0.75,"ophisPaymentProtocol":"ophis.prepaid.v1"}"#;
         let body: Body = serde_json::from_str(wire).expect("body with custom field");
         assert_eq!(body.identifier.as_deref(), Some("ophis-56"));
+
+        let relay_adapt = r#""relayAdapt":"0xF82d00fC51F730F42A00F85E74895a2849ffF2Dd","#;
+        for replacement in ["", r#""relayAdapt":null,"#] {
+            let body: Body = serde_json::from_str(&wire.replace(relay_adapt, replacement))
+                .expect("body without relay adapt");
+            assert_eq!(body.relay_adapt, None);
+        }
     }
 
     #[test]
