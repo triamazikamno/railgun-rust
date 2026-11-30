@@ -4,9 +4,10 @@ use super::{
     OutputPoiRecoveryStatus, PoiRpcClient, PostTransactionPoiData, PublicTxidCacheKey,
     PublicTxidLatestValidated, PublicTxidProofRequest, PublicTxidProofTarget,
     PublicTxidSyncRequest, PublicTxidTransaction, RecoveryChunk, RecoveryFailure, TREE_LEAF_COUNT,
-    TxidPublicCacheError, TxidPublicProof, U256, ValidatedRailgunTxidStatus, WalletConfig, debug,
-    hex, railgun_txid_leaf_hash_with_output_start, warn,
+    TxidPublicCacheError, TxidPublicProof, U256, ValidatedRailgunTxidStatus, WalletConfig,
+    WalletPrivatePoiClients, debug, hex, railgun_txid_leaf_hash_with_output_start, warn,
 };
+use crate::wallet::WalletPrivateRemoteError;
 
 #[derive(Debug)]
 pub(in crate::wallet) struct RecoveredOutputTxidData {
@@ -18,6 +19,7 @@ pub(in crate::wallet) struct PublicCacheTxidRecoveryRequest<'a> {
     pub(in crate::wallet) cfg: &'a WalletConfig,
     pub(in crate::wallet) poi_client: &'a PoiRpcClient,
     pub(in crate::wallet) http_client: Option<&'a reqwest::Client>,
+    pub(in crate::wallet) private_poi: &'a WalletPrivatePoiClients,
     pub(in crate::wallet) indexed_artifact_source: Option<&'a IndexedArtifactSourceConfig>,
     pub(in crate::wallet) recovery_chunk: &'a RecoveryChunk,
     pub(in crate::wallet) started: Instant,
@@ -28,6 +30,9 @@ pub(in crate::wallet) struct PublicCacheTxidRefreshRequest<'a> {
     pub(in crate::wallet) cfg: &'a WalletConfig,
     pub(in crate::wallet) poi_client: &'a PoiRpcClient,
     pub(in crate::wallet) http_client: Option<&'a reqwest::Client>,
+    /// Picks the transport: with a route provider, the refresh never uses
+    /// `poi_client` or `http_client`.
+    pub(in crate::wallet) private_poi: &'a WalletPrivatePoiClients,
     pub(in crate::wallet) indexed_artifact_source: Option<&'a IndexedArtifactSourceConfig>,
     pub(in crate::wallet) cache_key: PublicTxidCacheKey,
 }
@@ -40,6 +45,7 @@ pub(in crate::wallet) async fn refresh_public_txid_cache(
         cfg,
         poi_client,
         http_client,
+        private_poi,
         indexed_artifact_source,
         cache_key,
     } = request;
@@ -52,8 +58,45 @@ pub(in crate::wallet) async fn refresh_public_txid_cache(
             OUTPUT_POI_RECOVERY_TRANSIENT_RETRY_AFTER,
         ));
     }
+    // The closure's clients shadow the shared ones, which it must not use.
+    // Boxed: the routed refresh would otherwise bloat every recovery future.
+    Box::pin(private_poi.refresh_public_txids(
+        poi_client,
+        http_client,
+        |error| {
+            RecoveryFailure::retryable_category(
+                OutputPoiRecoveryStatus::MissingMerkleProof,
+                "public_txid_fetch_failed",
+                format!("open isolated route for TXID refresh failed: {error}"),
+                OUTPUT_POI_RECOVERY_TRANSIENT_RETRY_AFTER,
+            )
+        },
+        |poi_client, http_client| async move {
+            let latest = fetch_latest_validated_txid(&poi_client, cfg.chain.chain_id).await?;
+            public_data_plane
+                .sync_txid_public_cache(PublicTxidSyncRequest {
+                    key: cache_key.clone(),
+                    endpoint,
+                    http_client: http_client.as_ref(),
+                    latest,
+                    indexed_artifact_source,
+                })
+                .await
+                .map_err(|err| txid_public_cache_failure(&err))?;
+            validate_public_txid_checkpoints(public_data_plane, &cache_key, latest, &poi_client)
+                .await
+        },
+    ))
+    .await
+    .map_err(public_txid_refresh_failure)
+}
+
+async fn fetch_latest_validated_txid(
+    poi_client: &PoiRpcClient,
+    chain_id: u64,
+) -> Result<PublicTxidLatestValidated, RecoveryFailure> {
     let latest_validated = poi_client
-        .latest_validated_railgun_txid(DEFAULT_TXID_VERSION, EVM_CHAIN_TYPE, cfg.chain.chain_id)
+        .latest_validated_railgun_txid(DEFAULT_TXID_VERSION, EVM_CHAIN_TYPE, chain_id)
         .await
         .map_err(|err| {
             RecoveryFailure::retryable_category(
@@ -63,21 +106,25 @@ pub(in crate::wallet) async fn refresh_public_txid_cache(
                 OUTPUT_POI_RECOVERY_TRANSIENT_RETRY_AFTER,
             )
         })?;
-    let latest = PublicTxidLatestValidated {
+    Ok(PublicTxidLatestValidated {
         txid_index: latest_validated_txid_index(&latest_validated)?,
         merkleroot: latest_validated_txid_root(&latest_validated)?,
-    };
-    public_data_plane
-        .sync_txid_public_cache(PublicTxidSyncRequest {
-            key: cache_key.clone(),
-            endpoint,
-            http_client,
-            latest,
-            indexed_artifact_source,
-        })
-        .await
-        .map_err(|err| txid_public_cache_failure(&err))?;
-    validate_public_txid_checkpoints(public_data_plane, &cache_key, latest, poi_client).await
+    })
+}
+
+fn public_txid_refresh_failure(
+    error: WalletPrivateRemoteError<RecoveryFailure>,
+) -> RecoveryFailure {
+    match error {
+        WalletPrivateRemoteError::Remote(failure) => failure,
+        WalletPrivateRemoteError::Stale(_) => RecoveryFailure::retryable_category(
+            OutputPoiRecoveryStatus::TxFetchFailed,
+            "public_txid_fetch_failed",
+            "wallet changed during the public TXID refresh",
+            OUTPUT_POI_RECOVERY_TRANSIENT_RETRY_AFTER,
+        ),
+        WalletPrivateRemoteError::Check(never) => match never {},
+    }
 }
 
 async fn validate_public_txid_checkpoints(
@@ -162,6 +209,7 @@ pub(in crate::wallet) async fn recovered_output_txid_data_from_public_cache(
         cfg,
         poi_client,
         http_client,
+        private_poi,
         indexed_artifact_source,
         recovery_chunk,
         started,
@@ -246,6 +294,7 @@ pub(in crate::wallet) async fn recovered_output_txid_data_from_public_cache(
                 cfg,
                 poi_client,
                 http_client,
+                private_poi,
                 indexed_artifact_source,
                 cache_key: cache_key.clone(),
             })

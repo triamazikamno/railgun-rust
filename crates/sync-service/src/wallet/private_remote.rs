@@ -6,7 +6,9 @@ use super::{
 use crate::chain::{
     PendingOutputPoiHandoff, PendingOutputPoiHandoffFailure, PendingOutputPoiSubmitIntent,
 };
-use crate::poi_submission::{PoiSubmissionAdmission, PoiSubmissionPermit, PoiSubmissionRouting};
+use crate::poi_submission::{
+    PoiSubmissionAdmission, PoiSubmissionPermit, PoiSubmissionRouteError, PoiSubmissionRouting,
+};
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::{Mutex as StdMutex, PoisonError};
@@ -443,6 +445,41 @@ impl WalletPrivatePoiClients {
                     txid_merkleroot_index,
                     poi,
                 )
+            })
+            .await
+    }
+
+    /// Runs a public TXID cache refresh with the POI and HTTP clients it may
+    /// use. Without a route provider these are the shared clients. With one,
+    /// they are a fresh isolated route's, opened outside the submission
+    /// scheduler, and the open and the whole refresh run under the gate. A
+    /// failed open becomes `route_unavailable`'s error and sends nothing;
+    /// there is no fallback to the shared clients.
+    pub(crate) async fn refresh_public_txids<T, E, Refresh>(
+        &self,
+        shared_poi: &PoiRpcClient,
+        shared_http: Option<&reqwest::Client>,
+        route_unavailable: impl FnOnce(PoiSubmissionRouteError) -> E,
+        refresh: impl FnOnce(PoiRpcClient, Option<reqwest::Client>) -> Refresh,
+    ) -> Result<T, WalletPrivateRemoteError<E>>
+    where
+        Refresh: std::future::Future<Output = Result<T, E>>,
+    {
+        let Some(routing) = &self.routing else {
+            return refresh(shared_poi.clone(), shared_http.cloned())
+                .await
+                .map_err(WalletPrivateRemoteError::Remote);
+        };
+        self.effects
+            .gate
+            .dispatch(async {
+                let route = routing.open_route().await.map_err(route_unavailable)?;
+                // The refresh's clients drop with its future, before `route`.
+                refresh(
+                    shared_poi.clone_with_http_client(route.client().clone()),
+                    Some(route.client().clone()),
+                )
+                .await
             })
             .await
     }

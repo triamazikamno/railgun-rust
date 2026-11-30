@@ -784,6 +784,18 @@ impl PoiRpcClient {
         self
     }
 
+    /// A client for the same endpoint and request timeout that sends over
+    /// `http` instead.
+    #[must_use]
+    pub fn clone_with_http_client(&self, http: reqwest::Client) -> Self {
+        Self {
+            base_url: self.base_url.clone(),
+            http,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            request_timeout: self.request_timeout,
+        }
+    }
+
     fn next_id(&self) -> u64 {
         self.next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

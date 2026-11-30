@@ -51,6 +51,11 @@ impl PoiSubmissionRoute {
             guard: Box::new(guard),
         }
     }
+
+    /// The route's client, usable only while the route lives.
+    pub(crate) const fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
 }
 
 /// Why an isolated route could not be opened. The message must not contain
@@ -328,6 +333,12 @@ impl PoiSubmissionRouting {
             provider,
             submitter,
         }
+    }
+
+    /// Opens a fresh route for wallet traffic that is not a submission. It
+    /// bypasses the scheduler, so no spacing or route limit applies.
+    pub(crate) async fn open_route(&self) -> Result<PoiSubmissionRoute, PoiSubmissionRouteError> {
+        self.provider.isolated_route().await
     }
 }
 

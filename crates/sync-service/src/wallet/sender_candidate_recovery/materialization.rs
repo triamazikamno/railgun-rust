@@ -165,6 +165,7 @@ impl SenderCandidateProver<'_> {
                 cfg: request.cfg,
                 poi_client: request.poi_client,
                 http_client: request.http_client,
+                private_poi: request.private_poi,
                 indexed_artifact_source: request.indexed_artifact_source,
                 recovery_chunk,
                 started: Instant::now(),

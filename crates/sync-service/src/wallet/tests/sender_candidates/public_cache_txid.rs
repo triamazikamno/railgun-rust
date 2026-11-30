@@ -1,7 +1,20 @@
 use super::*;
 
-#[tokio::test]
-async fn public_cache_txid_recovery_refreshes_stale_marker_for_known_target() {
+/// Recovery of a wallet output at TXID index 1 while the public TXID cache is
+/// validated only through index 0, so it refreshes the cache. The refresh's
+/// indexed TXID request goes to `recovery_requests`; `latest_root` is the TXID
+/// root through the output.
+struct StaleMarkerRecovery {
+    root_dir: PathBuf,
+    store: Arc<DbStore>,
+    public_data_plane: ChainPublicDataPlane,
+    cfg: WalletConfig,
+    recovery_chunk: RecoveryChunk,
+    recovery_requests: std_mpsc::Receiver<String>,
+    latest_root: FixedBytes<32>,
+}
+
+async fn stale_marker_recovery() -> StaleMarkerRecovery {
     let spending_public_key = [uint!(4_U256), uint!(5_U256)];
     let scan_keys = ViewingKeyData::from_spending_public_key([7_u8; 32], spending_public_key);
     let mut input = test_wallet_utxo(0);
@@ -164,20 +177,60 @@ async fn public_cache_txid_recovery_refreshes_stale_marker_for_known_target() {
             }
     ));
     recovery_chunk.target_txid_index = Some(1);
+    let mut cfg = wallet_config(scan_keys.nullifying_key);
+    cfg.quick_sync_endpoint = Some(recovery_endpoint);
+    StaleMarkerRecovery {
+        root_dir,
+        store,
+        public_data_plane,
+        cfg,
+        recovery_chunk,
+        recovery_requests,
+        latest_root,
+    }
+}
+
+/// Private POI clients of a test wallet that stays current while the
+/// returned handle lives.
+fn test_private_poi(
+    routing: Option<PoiSubmissionRouting>,
+) -> (TestWalletHandle, WalletPrivatePoiClients) {
+    let handle = test_wallet_handle(Vec::new());
+    let authority = WalletPrivateMutationAuthority::new(&handle, 0, &CancellationToken::new())
+        .remote_authority();
+    let private_poi = WalletPrivatePoiClients::for_status(
+        authority,
+        Arc::new(RecordingPoiStatusClient::default()),
+    )
+    .with_submission_routing(routing, DeferredForcedSubmissions::default());
+    (handle, private_poi)
+}
+
+#[tokio::test]
+async fn public_cache_txid_recovery_refreshes_stale_marker_for_known_target() {
+    let StaleMarkerRecovery {
+        root_dir,
+        store,
+        public_data_plane,
+        cfg,
+        recovery_chunk,
+        recovery_requests,
+        latest_root,
+    } = stale_marker_recovery().await;
     let poi_mock = spawn_poi_rpc_sequence(vec![serde_json::json!({
         "validatedTxidIndex": 1,
         "validatedMerkleroot": hex::encode_prefixed(latest_root),
     })])
     .await;
     let poi_client = PoiRpcClient::new(poi_mock.url.clone());
-    let mut cfg = wallet_config(scan_keys.nullifying_key);
-    cfg.quick_sync_endpoint = Some(recovery_endpoint);
+    let (_handle, private_poi) = test_private_poi(None);
 
     recovered_output_txid_data_from_public_cache(PublicCacheTxidRecoveryRequest {
         public_data_plane: &public_data_plane,
         cfg: &cfg,
         poi_client: &poi_client,
         http_client: None,
+        private_poi: &private_poi,
         indexed_artifact_source: None,
         recovery_chunk: &recovery_chunk,
         started: Instant::now(),
@@ -213,6 +266,81 @@ async fn public_cache_txid_recovery_refreshes_stale_marker_for_known_target() {
         .expect("read refreshed marker")
         .expect("refreshed marker present");
     assert_eq!(latest.txid_index, 1);
+
+    drop(store);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+/// With a route provider, the refresh sends everything over a fresh isolated
+/// route and nothing over the shared clients. A failed open fails the
+/// recovery for a retry, which opens a new route.
+#[tokio::test]
+async fn routed_public_cache_txid_refresh_sends_only_over_isolated_routes() {
+    let StaleMarkerRecovery {
+        root_dir,
+        store,
+        public_data_plane,
+        cfg,
+        recovery_chunk,
+        recovery_requests,
+        ..
+    } = stale_marker_recovery().await;
+    // Without a latest root, the refresh validates the new checkpoint.
+    let poi_mock = spawn_poi_rpc_sequence(vec![
+        serde_json::json!({
+            "validatedTxidIndex": 1,
+            "validatedMerkleroot": null,
+        }),
+        serde_json::json!(true),
+    ])
+    .await;
+    // The shared clients reach the servers only through this proxy, while
+    // test routes connect directly.
+    let (shared_proxy, shared_requests) = spawn_http_response(Vec::new()).await;
+    let shared_http = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(shared_proxy.as_str()).expect("shared proxy"))
+        .build()
+        .expect("shared HTTP client");
+    let shared_poi = PoiRpcClient::with_http_client(poi_mock.url.clone(), shared_http.clone());
+    let routes = RecordingRoutes::new();
+    let (_handle, private_poi) = test_private_poi(Some(routes.routing(seeded_scheduler(0))));
+    let recover = || {
+        recovered_output_txid_data_from_public_cache(PublicCacheTxidRecoveryRequest {
+            public_data_plane: &public_data_plane,
+            cfg: &cfg,
+            poi_client: &shared_poi,
+            http_client: Some(&shared_http),
+            private_poi: &private_poi,
+            indexed_artifact_source: None,
+            recovery_chunk: &recovery_chunk,
+            started: Instant::now(),
+        })
+    };
+
+    routes.fail_opens(true);
+    let failure = recover().await.expect_err("recovery without a route");
+    assert!(failure.retry_after.is_some(), "{failure:?}");
+    routes.fail_opens(false);
+    recover().await.expect("retry recovers over a new route");
+    assert_eq!(routes.opens(), 2);
+
+    let refresh_request = recovery_requests
+        .recv_timeout(Duration::from_secs(2))
+        .expect("indexed TXID request");
+    assert!(refresh_request.contains("\"offset\":1"));
+    for method in ["ppoi_validated_txid", "ppoi_validate_txid_merkleroot"] {
+        let request = poi_mock
+            .requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("routed POI request");
+        assert_eq!(request["method"], method);
+    }
+    assert!(
+        shared_requests
+            .recv_timeout(Duration::from_millis(100))
+            .is_err(),
+        "the refresh must not use the shared clients"
+    );
 
     drop(store);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -308,11 +436,13 @@ async fn public_cache_txid_recovery_uses_artifact_bound_before_latest_refresh() 
     {
         let poi_mock = spawn_poi_rpc_sequence(Vec::new()).await;
         let poi_client = PoiRpcClient::new(poi_mock.url.clone());
+        let (_handle, private_poi) = test_private_poi(None);
         let result = recovered_output_txid_data_from_public_cache(PublicCacheTxidRecoveryRequest {
             public_data_plane: &public_data_plane,
             cfg: &cfg,
             poi_client: &poi_client,
             http_client: None,
+            private_poi: &private_poi,
             indexed_artifact_source: None,
             recovery_chunk: &chunk,
             started: Instant::now(),
