@@ -23,6 +23,13 @@ pub(super) struct Subscription {
     pub(super) last_drop_log: Option<Instant>,
 }
 
+impl Subscription {
+    fn matches(&self, pubsub_topic: &str, content_topic: &str) -> bool {
+        self.pubsub_topic == pubsub_topic
+            && self.content_topics.iter().any(|ct| ct == content_topic)
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum FilterOp {
     Subscribe { sub_id: SubId },
@@ -222,30 +229,34 @@ impl NodeInner {
             return;
         };
 
-        let hash = message.hash_key();
-
-        let mut filter = self.ops.filter.lock().await;
-
-        if filter.dedup_cache.contains(&hash) {
-            trace!(target: LOG_TARGET, %peer_id, "duplicate filter push, ignoring");
-            return;
-        }
-        filter.dedup_cache.put(hash, ());
-
-        // Route to matching subscriptions
         let Some(pubsub_topic) = push.pubsub_topic.as_deref() else {
             debug!(target: LOG_TARGET, %peer_id, "received filter push without pubsub topic");
             return;
         };
         let content_topic = &message.content_topic;
 
+        let mut filter = self.ops.filter.lock().await;
+
+        // Only a push some subscription receives may enter the dedup cache, so a peer can't use a
+        // wrong-topic copy to make the wallet drop the real one.
+        if !filter
+            .subscriptions
+            .values()
+            .any(|sub| sub.matches(pubsub_topic, content_topic))
+        {
+            trace!(target: LOG_TARGET, %peer_id, "filter push matches no subscription, ignoring");
+            return;
+        }
+        let hash = message.hash_key();
+        if filter.dedup_cache.contains(&hash) {
+            trace!(target: LOG_TARGET, %peer_id, "duplicate filter push, ignoring");
+            return;
+        }
+        filter.dedup_cache.put(hash, ());
+
         let mut closed = Vec::new();
         for (sub_id, sub) in &mut filter.subscriptions {
-            if sub.pubsub_topic != pubsub_topic {
-                continue;
-            }
-
-            if !sub.content_topics.iter().any(|ct| ct == content_topic) {
+            if !sub.matches(pubsub_topic, content_topic) {
                 continue;
             }
 

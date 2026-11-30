@@ -567,6 +567,48 @@ async fn wait_ready_needs_lightpush_and_filter_peers() {
     ));
 }
 
+#[tokio::test]
+async fn wrong_topic_filter_push_does_not_hide_the_subscribed_copy() {
+    const PUBSUB_TOPIC: &str = "/waku/2/rs/1/0";
+    const CONTENT_TOPIC: &str = "/railgun/v2/0-1-response/json";
+    let node = test_node(DiscoveryConfig::default());
+    let (sender, mut received) = mpsc::channel(4);
+    node.ops.filter.lock().await.subscriptions.insert(
+        SubId::next(&AtomicU64::new(0)),
+        Subscription {
+            pubsub_topic: PUBSUB_TOPIC.to_string(),
+            content_topics: vec![CONTENT_TOPIC.to_string()],
+            sender,
+            dropped_since_log: 0,
+            last_drop_log: None,
+        },
+    );
+    let push = |pubsub_topic: Option<&str>| proto::filter::MessagePush {
+        waku_message: Some(proto::WakuMessage {
+            content_topic: CONTENT_TOPIC.to_string(),
+            payload: b"response".to_vec(),
+            ..Default::default()
+        }),
+        pubsub_topic: pubsub_topic.map(str::to_string),
+    };
+    let peer_id = PeerId::random();
+
+    node.handle_filter_push(peer_id, push(None)).await;
+    node.handle_filter_push(peer_id, push(Some("/waku/2/rs/1/1")))
+        .await;
+    assert!(received.try_recv().is_err());
+
+    node.handle_filter_push(peer_id, push(Some(PUBSUB_TOPIC)))
+        .await;
+    assert_eq!(
+        received.try_recv().expect("subscribed copy").payload,
+        b"response"
+    );
+    node.handle_filter_push(peer_id, push(Some(PUBSUB_TOPIC)))
+        .await;
+    assert!(received.try_recv().is_err(), "duplicate is dropped");
+}
+
 fn quiet_config() -> WakuConfig {
     let mut config = WakuConfig::default();
     config.discovery.enr_trees.clear();
