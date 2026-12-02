@@ -24,6 +24,7 @@ const FEE_HISTORY_LOOKBACK: Duration = Duration::from_mins(2);
 const FEE_HISTORY_PAGE_LIMIT: u64 = 100;
 const DEFAULT_NWAKU_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const NWAKU_MAX_POLL_BYTES: usize = 16 * 1024 * 1024;
+const NWAKU_MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const BACKUP_PEER_DELAY: Duration = Duration::from_mins(1);
 const CACHE_SIZE: NonZeroUsize = match NonZeroUsize::new(500) {
     Some(n) => n,
@@ -961,7 +962,7 @@ impl Client {
         let payload_b64 = general_purpose::STANDARD.encode(json_payload_utf8);
         let body = PublishBody {
             payload: &payload_b64,
-            timestamp: now_micros() * 1000,
+            timestamp: now_millis() * 1_000_000,
             version: 0,
             content_topic,
         };
@@ -978,7 +979,12 @@ impl Client {
             .map_err(reqwest::Error::without_url)?;
         let status = res.status();
         if status != reqwest::StatusCode::OK {
-            let body = res.text().await.map_err(reqwest::Error::without_url)?;
+            let body = read_limited_body(res, NWAKU_MAX_ERROR_BODY_BYTES)
+                .await
+                .map_or_else(
+                    |error| error.to_string(),
+                    |body| String::from_utf8_lossy(&body).into_owned(),
+                );
             tracing::warn!(
                 %status,
                 body_len = body.len(),
@@ -1060,9 +1066,9 @@ pub fn relay_shard_pubsub_path(cluster_id: u32, shard_id: u32) -> String {
     format!("/waku/2/rs/{cluster_id}/{shard_id}")
 }
 
-fn now_micros() -> u64 {
+fn now_millis() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_micros() as u64,
+        Ok(duration) => duration.as_millis() as u64,
         Err(error) => {
             tracing::warn!(?error, "system time before unix epoch");
             0
@@ -1070,9 +1076,13 @@ fn now_micros() -> u64 {
     }
 }
 
+/// Wall-clock time in nanoseconds at millisecond precision, as js-waku sends: finer digits would
+/// single out this client and carry more of the clock's offset.
 fn now_nanos() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
+        Ok(duration) => {
+            i64::try_from(duration.as_millis()).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+        }
         Err(error) => {
             tracing::warn!(?error, "system time before unix epoch");
             0

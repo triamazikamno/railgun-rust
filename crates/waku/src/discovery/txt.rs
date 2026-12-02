@@ -38,6 +38,7 @@ impl TxtResolver {
             Some(http) => http,
             None => Client::builder()
                 .user_agent("waku-rust")
+                .referer(false)
                 .build()
                 .map_err(DnsResolveError::HttpClient)?,
         };

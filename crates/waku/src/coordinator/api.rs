@@ -236,13 +236,15 @@ impl WakuNode {
             }
 
             let mut expected = 0;
+            // Millisecond precision, as js-waku sends: finer digits would single out this client
+            // and carry more of the clock's offset.
             let now_ns = i64::try_from(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
-                    .as_nanos(),
+                    .as_millis(),
             )
-            .unwrap_or(i64::MAX);
+            .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000));
 
             for peer_id in candidates {
                 let req_id = self.inner.ops.next_req_id();
