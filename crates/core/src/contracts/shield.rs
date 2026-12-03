@@ -1,3 +1,4 @@
+use alloy::primitives::ruint::UintTryFrom as _;
 use alloy::primitives::{Address, FixedBytes, U256, Uint, keccak256};
 use alloy::sol_types::SolCall;
 
@@ -25,6 +26,8 @@ pub enum ShieldError {
     InvalidPrivateKey,
     #[error("ECDSA signing failed")]
     SigningFailed,
+    #[error("shield amount exceeds the uint120 note value")]
+    ValueTooLarge,
 }
 
 /// Railgun fee denominator, `BASIS_POINTS` in `RailgunLogic`.
@@ -83,7 +86,7 @@ pub fn build_shield_calldata(
         master_public_key,
         viewing_public_key,
         TokenData::erc20(token_address),
-        Uint::<120, 2>::from(amount),
+        Uint::<120, 2>::uint_try_from(amount).map_err(|_| ShieldError::ValueTooLarge)?,
         shield_private_key,
     )?;
     Ok(shieldCall {
