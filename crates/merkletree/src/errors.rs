@@ -13,4 +13,6 @@ pub enum SyncError {
         tree_position: u64,
         max_position: u64,
     },
+    #[error("quick sync reached {0} commitments before the target block")]
+    TooManyCommitments(usize),
 }

@@ -198,7 +198,7 @@ where
         {
             break;
         }
-        if total_commitments >= max_commitments {
+        if commitment_cap_reached(total_commitments, max_commitments, end_block)? {
             break;
         }
         commitment_cursor = max_block_seen;
@@ -217,6 +217,22 @@ where
         nullifiers: 0,
         unshields: 0,
     })
+}
+
+/// An open-ended run stops at the cap with what it has. With a target, stopping would leave the
+/// forest short of the block it reports, so that is an error.
+const fn commitment_cap_reached(
+    total: usize,
+    max: usize,
+    end_block: Option<u64>,
+) -> SyncResult<bool> {
+    if total < max {
+        return Ok(false);
+    }
+    if end_block.is_some() {
+        return Err(SyncError::TooManyCommitments(total));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

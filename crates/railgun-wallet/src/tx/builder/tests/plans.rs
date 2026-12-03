@@ -73,12 +73,14 @@ fn assert_calldata_follows_chunks(call: &TransactionCall, chunks: &[TransactionP
 }
 
 /// The fields a plain plan copies from its first chunk.
-fn first_chunk_fields(chunk: &TransactionPlanChunk) -> (u32, U256, String, String, [U256; 3]) {
+fn first_chunk_fields(
+    chunk: &TransactionPlanChunk,
+) -> (u32, U256, String, PrivateInputs, [U256; 3]) {
     (
         chunk.tree_number,
         chunk.merkle_root,
         format!("{:?}", chunk.public_inputs),
-        format!("{:?}", chunk.private_inputs),
+        chunk.private_inputs.clone(),
         chunk.signature,
     )
 }
@@ -105,7 +107,7 @@ async fn plain_unshield_plan(
         plan.tree_number,
         plan.merkle_root,
         format!("{:?}", plan.public_inputs),
-        format!("{:?}", plan.private_inputs),
+        plan.private_inputs.clone(),
         plan.signature,
     );
     assert_eq!(plan_fields, first_chunk_fields(&plan.chunks[0]));
@@ -130,7 +132,7 @@ async fn plain_send_plan(wallet: &WalletKeys, utxos: &[Utxo], request: &SendRequ
         plan.tree_number,
         plan.merkle_root,
         format!("{:?}", plan.public_inputs),
-        format!("{:?}", plan.private_inputs),
+        plan.private_inputs.clone(),
         plan.signature,
     );
     assert_eq!(plan_fields, first_chunk_fields(&plan.chunks[0]));

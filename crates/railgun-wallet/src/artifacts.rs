@@ -225,6 +225,8 @@ impl ArtifactSource {
         self.assert_variant_exists(nullifiers, commitments)?;
         let variant = variant_name(nullifiers, commitments);
         let paths = self.artifact_paths(&variant);
+        // Cache hits skip the hash check, so callers must protect the cache directory from
+        // untrusted writes: a replaced wasm module can print private witness inputs to stdout.
         if paths.zkey.exists() && paths.wasm.exists() {
             return Ok(paths);
         }

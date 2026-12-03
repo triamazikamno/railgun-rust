@@ -323,7 +323,7 @@ pub struct PublicInputs {
     pub commitments_out: Vec<U256>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PrivateInputs {
     pub token_address: U256,
     pub random_in: Vec<U256>,
@@ -334,6 +334,12 @@ pub struct PrivateInputs {
     pub public_key: [U256; 2],
     pub npk_out: Vec<U256>,
     pub nullifying_key: U256,
+}
+
+impl std::fmt::Debug for PrivateInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateInputs(<redacted>)")
+    }
 }
 
 impl PublicInputs {

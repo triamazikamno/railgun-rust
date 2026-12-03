@@ -101,6 +101,8 @@ impl TryFrom<&Address> for AddressData {
 
         let master_public_key = U256::from_be_slice(&bytes[1..33]);
 
+        // The Railgun Engine decodes the network ID (bytes 33..41). We skip it because notes
+        // identify the recipient by the same two public keys on every chain.
         let mut vpk = [0u8; 32];
         vpk.copy_from_slice(&bytes[41..73]);
 
@@ -183,12 +185,18 @@ impl ShareableViewingKey {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ViewingKeyData {
     pub viewing_private_key: [u8; 32],
     pub viewing_public_key: PublicKey,
     pub nullifying_key: U256,
     pub master_public_key: U256,
+}
+
+impl std::fmt::Debug for ViewingKeyData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ViewingKeyData(<redacted>)")
+    }
 }
 
 impl ViewingKeyData {
