@@ -1253,11 +1253,14 @@ const fn poi_circuit_size(inputs: &PoiProofInputs) -> (usize, usize) {
 }
 
 fn poi_witness_store(max_inputs: usize, max_outputs: usize) -> Store {
+    #[cfg(feature = "singlepass")]
     if use_singlepass_poi_witness(max_inputs, max_outputs) {
         return Store::new(wasmer::sys::EngineBuilder::new(
             wasmer_compiler_singlepass::Singlepass::default(),
         ));
     }
+    #[cfg(not(feature = "singlepass"))]
+    let _ = (max_inputs, max_outputs);
     Store::default()
 }
 
@@ -1269,8 +1272,10 @@ const fn poi_witness_compiler_name(max_inputs: usize, max_outputs: usize) -> &'s
     }
 }
 
+/// Singlepass is only used for the large 13x13 POI circuit, and only when the
+/// `singlepass` feature is enabled; otherwise Cranelift compiles every witness.
 const fn use_singlepass_poi_witness(max_inputs: usize, max_outputs: usize) -> bool {
-    max_inputs == 13 && max_outputs == 13
+    cfg!(feature = "singlepass") && max_inputs == 13 && max_outputs == 13
 }
 
 fn ark_proof_to_sol(proof: &Proof<Bn254>) -> SnarkProof {
@@ -1380,8 +1385,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "singlepass")]
     fn poi_witness_uses_singlepass_for_large_recovery_circuit() {
         assert_eq!(poi_witness_compiler_name(13, 13), "singlepass");
+        assert_eq!(poi_witness_compiler_name(3, 3), "default");
+    }
+
+    #[test]
+    #[cfg(not(feature = "singlepass"))]
+    fn poi_witness_uses_default_compiler_without_singlepass() {
+        assert_eq!(poi_witness_compiler_name(13, 13), "default");
         assert_eq!(poi_witness_compiler_name(3, 3), "default");
     }
 

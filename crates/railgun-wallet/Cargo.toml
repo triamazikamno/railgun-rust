@@ -3,6 +3,13 @@ name = "railgun-wallet"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["singlepass"]
+# Compile the 13x13 POI witness with Wasmer Singlepass. Singlepass 6.x is
+# licensed BUSL-1.1 (production use requires a Wasmer sponsorship); without this
+# feature every witness uses the default Cranelift compiler (MIT).
+singlepass = ["wasmer/singlepass", "dep:wasmer-compiler-singlepass"]
+
 [dependencies]
 aes = { workspace = true }
 alloy = { workspace = true, features = ["serde"] }
@@ -42,8 +49,8 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
 byteorder = { workspace = true }
-wasmer = { version = "6.1", features = ["singlepass"] }
-wasmer-compiler-singlepass = "6.1"
+wasmer = "6.1"
+wasmer-compiler-singlepass = { version = "6.1", optional = true }
 tokio = { workspace = true, features = ["sync"] }
 rayon = { workspace = true }
 zeroize = "1"
