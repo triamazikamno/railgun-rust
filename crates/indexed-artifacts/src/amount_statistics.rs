@@ -1,11 +1,15 @@
-use alloy_primitives::{Address, FixedBytes, U256, hex};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use alloy_primitives::{Address, FixedBytes, U256};
+use ed25519_dalek::SigningKey;
+// The tests sign hand-written bodies through `use super::*`.
+#[cfg(test)]
+use ed25519_dalek::Signer;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
     ChainScope, ChunkError, CompressionAlgorithm, PublisherIdentity, compress_bytes,
     decompress_bytes_with_limit,
+    signed_manifest::{self, SignedManifestBody, SignedManifestError},
 };
 
 pub const AMOUNT_STATISTICS_SNAPSHOT_ENCODING_VERSION: u16 = 1;
@@ -225,12 +229,7 @@ impl AmountStatisticsManifestEnvelope {
         manifest: &AmountStatisticsManifest,
         signing_key: &SigningKey,
     ) -> Result<Self, AmountStatisticsError> {
-        let publisher =
-            PublisherIdentity::ed25519(FixedBytes::from(signing_key.verifying_key().to_bytes()));
-        let mut manifest = manifest.clone();
-        manifest.publisher = publisher.clone();
-        let body = serde_json::to_string(&manifest)?;
-        let signature = FixedBytes::from(signing_key.sign(body.as_bytes()).to_bytes());
+        let (body, publisher, signature) = signed_manifest::sign(manifest, signing_key)?;
         Ok(Self {
             body,
             publisher,
@@ -246,44 +245,30 @@ impl AmountStatisticsManifestEnvelope {
         &self,
         trusted_publisher_pubkey: &[u8; 32],
     ) -> Result<AmountStatisticsManifest, AmountStatisticsError> {
-        if self.publisher.public_key.as_slice() != trusted_publisher_pubkey.as_slice() {
-            return Err(publisher_key_mismatch(
-                trusted_publisher_pubkey,
-                &self.publisher,
-            ));
-        }
-        let verifying_key = VerifyingKey::from_bytes(trusted_publisher_pubkey)
-            .map_err(AmountStatisticsError::PublicKey)?;
-        verifying_key
-            .verify(
-                self.body.as_bytes(),
-                &Signature::from_bytes(&self.signature.0),
-            )
-            .map_err(AmountStatisticsError::Signature)?;
-
-        let manifest: AmountStatisticsManifest = serde_json::from_str(&self.body)?;
-        if manifest.format_version != AMOUNT_STATISTICS_MANIFEST_FORMAT_VERSION {
-            return Err(AmountStatisticsError::UnsupportedManifestFormatVersion(
-                manifest.format_version,
-            ));
-        }
-        if manifest.publisher != self.publisher {
-            return Err(publisher_key_mismatch(
-                &self.publisher.public_key.0,
-                &manifest.publisher,
-            ));
-        }
-        Ok(manifest)
+        signed_manifest::verify(
+            &self.body,
+            &self.publisher,
+            &self.signature,
+            trusted_publisher_pubkey,
+        )
     }
 }
 
-fn publisher_key_mismatch(
-    expected: &[u8; 32],
-    actual: &PublisherIdentity,
-) -> AmountStatisticsError {
-    AmountStatisticsError::PublisherKeyMismatch {
-        expected: hex::encode_prefixed(expected),
-        actual: hex::encode_prefixed(actual.public_key.as_slice()),
+impl SignedManifestBody for AmountStatisticsManifest {
+    type Error = AmountStatisticsError;
+
+    const FORMAT_VERSION: u16 = AMOUNT_STATISTICS_MANIFEST_FORMAT_VERSION;
+
+    fn format_version(&self) -> u16 {
+        self.format_version
+    }
+
+    fn publisher(&self) -> &PublisherIdentity {
+        &self.publisher
+    }
+
+    fn set_publisher(&mut self, publisher: PublisherIdentity) {
+        self.publisher = publisher;
     }
 }
 
@@ -307,6 +292,22 @@ pub enum AmountStatisticsError {
     PublicKey(#[source] ed25519_dalek::SignatureError),
     #[error("amount statistics manifest signature verification failed")]
     Signature(#[source] ed25519_dalek::SignatureError),
+}
+
+impl From<SignedManifestError> for AmountStatisticsError {
+    fn from(error: SignedManifestError) -> Self {
+        match error {
+            SignedManifestError::Json(error) => Self::Json(error),
+            SignedManifestError::PublisherKeyMismatch { expected, actual } => {
+                Self::PublisherKeyMismatch { expected, actual }
+            }
+            SignedManifestError::PublicKey(error) => Self::PublicKey(error),
+            SignedManifestError::Signature(error) => Self::Signature(error),
+            SignedManifestError::UnsupportedFormatVersion(version) => {
+                Self::UnsupportedManifestFormatVersion(version)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

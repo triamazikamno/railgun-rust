@@ -4,6 +4,8 @@ use crate::amount_statistics::AmountStatisticsStatus;
 use crate::indexed_artifacts::tests::{
     ManifestGateway, config as indexed_artifact_test_config, ipns_name, test_ipns_keypair,
 };
+use crate::manager::SyncManager;
+use crate::site_lists::SiteListSource;
 
 #[tokio::test]
 async fn wallet_startup_reuses_recent_rows_before_short_tail_hedge() {
@@ -126,33 +128,19 @@ async fn wallet_startup_replays_empty_coverage_endpoint_hash_to_checkpoint() {
 
 #[tokio::test]
 async fn stalled_amount_statistics_refresh_leaves_wallet_readiness_unchanged() {
-    let scope = test_scope();
-    let rpc = JsonRpcServer::spawn_handler(log_range_rpc_handler(Vec::new(), 110, |_, _, _| None));
-    // Knows no path. It holds its first request, the chain's statistics IPNS resolution, past
-    // the readiness deadline below, and answers any later request with 404.
-    let gateway = ManifestGateway::spawn(HashMap::new(), 1);
     let statistics_name = ipns_name(&test_ipns_keypair());
-    let mut artifacts = indexed_artifact_test_config([7; 32], None);
-    artifacts.gateway_urls = vec![gateway.url.clone()];
-    artifacts.amount_statistics_ipns_name = Some(statistics_name.clone());
-    let rpcs = Arc::new(QueryRpcPool::new(
-        vec![rpc.url.clone()],
-        Duration::from_secs(1),
-    ));
-    let mut chain = test_chain_config(&scope, rpcs, Some(artifacts));
-    // Keeps the chain loops idle after their first pass.
-    chain.sync.poll_interval = Duration::from_mins(1);
-    let (root_dir, db) = open_forest_db("wallet-startup-stalled-amount-statistics");
-    // A forest at the safe head, so chain start runs no forest catch-up.
-    seed_loaded_forest(&db, &chain, 110, [0x11; 32]);
+    let stalled = StalledArtifactChain::new(
+        "wallet-startup-stalled-amount-statistics",
+        Some(statistics_name.clone()),
+    );
     let lease = crate::runtime_admission::DbRuntimeLease::acquire(
-        &db,
+        &stalled.db,
         crate::runtime_admission::DbRuntimeOwnerKind::SyncManager,
     )
     .expect("runtime lease");
     let service = ChainService::prepare(
-        Arc::clone(&db),
-        chain,
+        Arc::clone(&stalled.db),
+        stalled.chain.clone(),
         test_proxy_poi_policy(),
         lease,
         None,
@@ -161,13 +149,111 @@ async fn stalled_amount_statistics_refresh_leaves_wallet_readiness_unchanged() {
     .await
     .expect("chain start")
     .activate();
-    tokio::time::timeout(Duration::from_secs(5), gateway.wait_for_requests(1))
-        .await
-        .expect("statistics refresh starts with the chain");
+    stalled.expect_first_request(&statistics_name).await;
+
+    let _handle = wallet_ready_over_recorded_coverage(&service, &stalled.rpc.url).await;
+
     assert_eq!(
-        gateway.request_paths()[0],
-        format!("/ipns/{statistics_name}?format=ipns-record")
+        service.amount_statistics_status(SystemTime::now()),
+        AmountStatisticsStatus::NotYetAvailable
     );
+    service.unregister_all_wallets().await;
+    service.shutdown().await;
+    drop(service);
+    stalled.remove();
+}
+
+#[tokio::test]
+async fn stalled_site_list_refresh_leaves_wallet_readiness_unchanged() {
+    let site_lists_name = ipns_name(&test_ipns_keypair());
+    let stalled = StalledArtifactChain::new("wallet-startup-stalled-site-lists", None);
+    let manager =
+        SyncManager::new(Arc::clone(&stalled.db), test_proxy_poi_policy()).expect("sync manager");
+    manager.start_site_list_refresh(
+        Some(SiteListSource {
+            ipns_name: site_lists_name.clone(),
+            artifacts: stalled.artifacts.clone(),
+        }),
+        reqwest::Client::new(),
+    );
+    stalled.expect_first_request(&site_lists_name).await;
+    let service = manager
+        .add_chain(stalled.chain.clone())
+        .await
+        .expect("chain start");
+
+    let _handle = wallet_ready_over_recorded_coverage(&service, &stalled.rpc.url).await;
+
+    assert!(manager.site_lists().borrow().is_empty());
+    service.unregister_all_wallets().await;
+    manager.shutdown().await;
+    drop(service);
+    drop(manager);
+    stalled.remove();
+}
+
+/// A chain whose RPC reports block 110 and no logs, with a loaded forest at that head, so chain
+/// start runs no forest catch-up. Its indexed artifact source's only gateway knows no path: it
+/// holds its first request past any readiness deadline and answers later ones with 404.
+struct StalledArtifactChain {
+    rpc: JsonRpcServer,
+    gateway: ManifestGateway,
+    artifacts: IndexedArtifactSourceConfig,
+    chain: ChainConfig,
+    root_dir: PathBuf,
+    db: Arc<DbStore>,
+}
+
+impl StalledArtifactChain {
+    fn new(db_name: &str, amount_statistics_ipns_name: Option<String>) -> Self {
+        let rpc =
+            JsonRpcServer::spawn_handler(log_range_rpc_handler(Vec::new(), 110, |_, _, _| None));
+        let gateway = ManifestGateway::spawn(HashMap::new(), 1);
+        let mut artifacts = indexed_artifact_test_config([7; 32], None);
+        artifacts.gateway_urls = vec![gateway.url.clone()];
+        artifacts.amount_statistics_ipns_name = amount_statistics_ipns_name;
+        let rpcs = Arc::new(QueryRpcPool::new(
+            vec![rpc.url.clone()],
+            Duration::from_secs(1),
+        ));
+        let mut chain = test_chain_config(&test_scope(), rpcs, Some(artifacts.clone()));
+        // Keeps the chain loops idle after their first pass.
+        chain.sync.poll_interval = Duration::from_mins(1);
+        let (root_dir, db) = open_forest_db(db_name);
+        seed_loaded_forest(&db, &chain, 110, [0x11; 32]);
+        Self {
+            rpc,
+            gateway,
+            artifacts,
+            chain,
+            root_dir,
+            db,
+        }
+    }
+
+    /// Waits for the gateway's first request and checks it resolves `ipns_name`.
+    async fn expect_first_request(&self, ipns_name: &str) {
+        tokio::time::timeout(Duration::from_secs(5), self.gateway.wait_for_requests(1))
+            .await
+            .expect("the refresh sends its first request");
+        assert_eq!(
+            self.gateway.request_paths()[0],
+            format!("/ipns/{ipns_name}?format=ipns-record")
+        );
+    }
+
+    fn remove(self) {
+        drop(self.db);
+        fs::remove_dir_all(self.root_dir).expect("remove temp db dir");
+    }
+}
+
+/// Registers a wallet over recorded empty public coverage of blocks 101 to 110 and waits a second
+/// for it to become ready.
+async fn wallet_ready_over_recorded_coverage(
+    service: &Arc<ChainService>,
+    rpc_url: &Url,
+) -> WalletHandle {
     service
         .public_data_plane
         .record_recent_public_scan_rows(PublicScanRows {
@@ -179,26 +265,17 @@ async fn stalled_amount_statistics_refresh_leaves_wallet_readiness_unchanged() {
         })
         .await
         .expect("record empty public coverage");
-    let mut cfg = test_wallet_config(&scope, rpc.url.clone());
+    let mut cfg = test_wallet_config(&test_scope(), rpc_url.clone());
     cfg.start_block = Some(101);
     cfg.sync_to_block = Some(110);
 
     let mut handle = service.register_wallet(cfg).await.expect("register wallet");
     tokio::time::timeout(Duration::from_secs(1), handle.wait_until_ready())
         .await
-        .expect("wallet ready while statistics stall")
+        .expect("wallet ready while the artifact gateway stalls")
         .expect("wallet readiness succeeded");
-
     assert_eq!(handle.last_scanned(), Some(110));
-    assert_eq!(
-        service.amount_statistics_status(SystemTime::now()),
-        AmountStatisticsStatus::NotYetAvailable
-    );
-    service.unregister_all_wallets().await;
-    service.shutdown().await;
-    drop(service);
-    drop(db);
-    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+    handle
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use local_db::DbConfig;
 use url::Url;
 
 use super::*;
+use crate::indexed_artifacts::tests::{ManifestGateway, config, ipns_name, test_ipns_keypair};
 use crate::types::{PoiArtifactManifestSource, PoiArtifactSourceConfig, PoiProxyFallback};
 
 struct StalledRpc {
@@ -680,6 +681,60 @@ async fn shutdown_is_terminal_idempotent_and_allows_chain_replacement_before_it(
     drop(manager);
     drop(db);
     fs::remove_dir_all(root).expect("remove manager shutdown db");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn site_list_refresh_needs_a_source_and_ends_before_shutdown_releases_ownership() {
+    let (db, root) = test_db("site-list-refresh-shutdown");
+    let manager =
+        SyncManager::new(Arc::clone(&db), proxy_policy()).expect("acquire manager ownership");
+    // Holds every request, so the refresh stays in flight until shutdown cancels it.
+    let gateway = ManifestGateway::spawn(HashMap::new(), usize::MAX);
+    let mut artifacts = config([7; 32], None);
+    artifacts.gateway_urls = vec![gateway.url.clone()];
+    let source = SiteListSource {
+        ipns_name: ipns_name(&test_ipns_keypair()),
+        artifacts,
+    };
+
+    manager.start_site_list_refresh(None, reqwest::Client::new());
+    assert!(
+        !site_list_refresh_started(&manager),
+        "no source, no refresh"
+    );
+    manager.start_site_list_refresh(Some(source.clone()), reqwest::Client::new());
+    tokio::time::timeout(Duration::from_secs(2), gateway.wait_for_requests(1))
+        .await
+        .expect("the refresh starts");
+
+    tokio::time::timeout(Duration::from_secs(2), manager.shutdown())
+        .await
+        .expect("shutdown cancels the stalled refresh");
+    // The refresh holds a clone of the runtime lease, so ownership is free only once it ended.
+    let replacement =
+        SyncManager::new(Arc::clone(&db), proxy_policy()).expect("shutdown joined the refresh");
+    manager.start_site_list_refresh(Some(source), reqwest::Client::new());
+    assert!(
+        !site_list_refresh_started(&manager),
+        "no refresh after shutdown"
+    );
+    assert_eq!(gateway.request_count(), 1, "no request follows shutdown");
+    assert!(manager.site_lists().borrow().is_empty());
+    replacement.shutdown().await;
+
+    drop(replacement);
+    drop(manager);
+    drop(db);
+    fs::remove_dir_all(root).expect("remove site-list refresh db");
+}
+
+fn site_list_refresh_started(manager: &SyncManager) -> bool {
+    manager
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .site_list_task
+        .is_some()
 }
 
 fn proxy_policy() -> GlobalPoiPolicy {

@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod amount_statistics;
+mod signed_manifest;
+mod site_lists;
 
 pub use amount_statistics::*;
+pub use site_lists::*;
 
 pub const INDEXED_ARTIFACT_MANIFEST_FORMAT_VERSION: u16 = 1;
 pub const INDEXED_ARTIFACT_CATALOG_FORMAT_VERSION: u16 = 1;

@@ -13,6 +13,7 @@ use crate::poi_artifacts::{
     reset_raw_chunk_cache,
 };
 use crate::runtime_admission::{DbRuntimeLease, DbRuntimeOwnerKind};
+use crate::site_lists::clear_site_lists;
 use crate::txid_cache::reset_txid_public_cache;
 
 pub(crate) const WALLET_SCAN_ARTIFACT_CHUNK_BLOB_KIND: &str = "wallet_scan_artifact_chunks";
@@ -45,6 +46,7 @@ pub enum PersistedPublicSyncCacheKind {
     PoiArtifactCheckpointChunks,
     PoiCorpus,
     AmountStatistics,
+    SiteLists,
 }
 
 impl fmt::Display for PersistedPublicSyncCacheKind {
@@ -55,6 +57,7 @@ impl fmt::Display for PersistedPublicSyncCacheKind {
             Self::PoiArtifactCheckpointChunks => "POI artifact checkpoint chunk cache",
             Self::PoiCorpus => "POI corpus",
             Self::AmountStatistics => "amount statistics cache",
+            Self::SiteLists => "site lists cache",
         })
     }
 }
@@ -104,6 +107,7 @@ pub struct PersistedPublicSyncCacheResetReport {
     pub txid_blob_entries_removed: u64,
     pub poi_artifact_checkpoint_chunk_entries_removed: u64,
     pub amount_statistics_entries_removed: u64,
+    pub site_list_entries_removed: u64,
 }
 
 impl PersistedPublicSyncCacheResetReport {
@@ -113,6 +117,7 @@ impl PersistedPublicSyncCacheResetReport {
             .saturating_add(self.txid_blob_entries_removed)
             .saturating_add(self.poi_artifact_checkpoint_chunk_entries_removed)
             .saturating_add(self.amount_statistics_entries_removed)
+            .saturating_add(self.site_list_entries_removed)
     }
 
     const fn record_txid_reset(&mut self, reset: crate::txid_cache::TxidPublicCacheReset) {
@@ -136,6 +141,8 @@ impl PersistedPublicSyncCacheResetReport {
 /// snapshot may store that verified snapshot again. The row is also the statistics rollback floor,
 /// so a session started after the reset accepts any correctly signed manifest, as a fresh install
 /// does; the six-hour covered-block limit still applies.
+///
+/// Site lists work the same way: a running refresh keeps its held lists and may store them again.
 pub async fn reset_persisted_public_sync_caches(
     db: &DbStore,
 ) -> Result<PersistedPublicSyncCacheResetReport, PersistedPublicSyncCacheResetError> {
@@ -171,6 +178,13 @@ pub async fn reset_persisted_public_sync_caches(
     report.amount_statistics_entries_removed = clear_amount_statistics(db).map_err(|error| {
         PersistedPublicSyncCacheResetError::new(
             PersistedPublicSyncCacheKind::AmountStatistics,
+            error,
+            report,
+        )
+    })?;
+    report.site_list_entries_removed = clear_site_lists(db).map_err(|error| {
+        PersistedPublicSyncCacheResetError::new(
+            PersistedPublicSyncCacheKind::SiteLists,
             error,
             report,
         )

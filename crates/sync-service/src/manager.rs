@@ -6,7 +6,9 @@ use std::time::SystemTime;
 use alloy::primitives::Address;
 use futures::future::join_all;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use local_db::DbStore;
 
@@ -21,6 +23,7 @@ use crate::public_cache::{
     reset_persisted_public_sync_caches,
 };
 use crate::runtime_admission::{DbRuntimeLease, DbRuntimeOwnerKind};
+use crate::site_lists::{HeldSiteLists, SiteListSource, SiteListsClient, SiteListsRefresh};
 use crate::types::{ChainConfig, ChainKey, GlobalPoiPolicy, WalletConfig};
 use crate::wallet::WalletHandle;
 use trustless_artifacts::GatewayPool;
@@ -100,6 +103,7 @@ pub struct SyncManager {
     /// Shared by every chain so admission spacing spans all of them.
     poi_submission_scheduler: Arc<PoiSubmissionScheduler>,
     state: Arc<StdMutex<SyncManagerState>>,
+    site_lists: watch::Sender<Arc<HeldSiteLists>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +122,8 @@ struct SyncManagerState {
     reset: Option<watch::Sender<bool>>,
     shutdown: Option<watch::Sender<bool>>,
     next_start_id: u64,
+    site_list_cancel: CancellationToken,
+    site_list_task: Option<JoinHandle<()>>,
 }
 
 struct PendingChainStart {
@@ -237,7 +243,10 @@ impl SyncManager {
                 reset: None,
                 shutdown: None,
                 next_start_id: 1,
+                site_list_cancel: CancellationToken::new(),
+                site_list_task: None,
             })),
+            site_lists: watch::Sender::default(),
         })
     }
 
@@ -441,6 +450,7 @@ impl SyncManager {
                     for service in state.chains.values() {
                         service.begin_shutdown();
                     }
+                    state.site_list_cancel.cancel();
                     let reset = state.reset.as_ref().map(watch::Sender::subscribe);
                     let (shutdown, done) = watch::channel(false);
                     state.shutdown = Some(shutdown);
@@ -503,6 +513,44 @@ impl SyncManager {
             .chains
             .get(chain)
             .map(|service| service.amount_statistics_status(now))
+    }
+
+    /// Starts the site-list refresh, which publishes the stored lists, then fetches at once and
+    /// every [`crate::SITE_LISTS_REFRESH_INTERVAL`] until shutdown. Spawns nothing without a
+    /// source, once shutdown has begun, or when a refresh was already started.
+    pub fn start_site_list_refresh(
+        &self,
+        source: Option<SiteListSource>,
+        http_client: reqwest::Client,
+    ) {
+        let Some(source) = source else {
+            return;
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.lifecycle != SyncManagerLifecycle::Running || state.site_list_task.is_some() {
+            return;
+        }
+        let Some(lease) = state.lease.clone() else {
+            return;
+        };
+        let refresh = SiteListsRefresh::new(
+            SiteListsClient::new(source, http_client),
+            Arc::clone(&self.db),
+            self.site_lists.clone(),
+            Some(lease),
+        );
+        let task = tokio::spawn(refresh.run(state.site_list_cancel.clone()));
+        state.site_list_task = Some(task);
+    }
+
+    /// The accepted site lists, which change whenever a refresh accepts different lists. Makes no
+    /// request.
+    #[must_use]
+    pub fn site_lists(&self) -> watch::Receiver<Arc<HeldSiteLists>> {
+        self.site_lists.subscribe()
     }
 
     pub async fn wallet_handle(&self, chain: &ChainKey, cache_key: &str) -> Option<WalletHandle> {
@@ -729,6 +777,7 @@ impl Drop for SyncManager {
         for service in state.chains.values() {
             service.begin_shutdown();
         }
+        state.site_list_cancel.cancel();
     }
 }
 
@@ -815,6 +864,7 @@ async fn run_manager_shutdown(
     for service in services {
         service.shutdown().await;
     }
+    join_site_list_refresh(&state).await;
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -822,6 +872,22 @@ async fn run_manager_shutdown(
     state.lifecycle = SyncManagerLifecycle::Stopped;
     if let Some(done) = state.shutdown.take() {
         let _ = done.send(true);
+    }
+}
+
+/// Waits for the cancelled site-list refresh, which writes to the public cache, so it ends before
+/// the runtime lease is released.
+async fn join_site_list_refresh(state: &StdMutex<SyncManagerState>) {
+    let Some(task) = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .site_list_task
+        .take()
+    else {
+        return;
+    };
+    if let Some(error) = task.await.err().filter(|error| !error.is_cancelled()) {
+        warn!(?error, "site list refresh failed during shutdown");
     }
 }
 

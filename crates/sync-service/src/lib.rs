@@ -10,6 +10,7 @@ pub mod poi_v4;
 mod public_cache;
 mod runtime_admission;
 mod sender_candidate;
+mod site_lists;
 mod trustless_artifacts {
     #[cfg(test)]
     pub(crate) use ::trustless_artifacts::TrustlessHttpSource;
@@ -48,11 +49,15 @@ pub use public_cache::{
     PersistedPublicSyncCacheResetReport, reset_offline_poi_corpus,
     reset_persisted_public_sync_caches,
 };
+pub use railgun_indexed_artifacts::PhishingHostsSnapshot;
 pub use sender_candidate::{
     SENDER_TRANSACTION_CANDIDATE_FORMAT_VERSION, SenderTransactionCandidate,
     SenderTransactionCandidateError, SenderTransactionCandidateOutput,
     SenderTransactionCandidateSpend, SenderTransactionCandidateUnshield,
     sender_transaction_candidate_rewind_ids,
+};
+pub use site_lists::{
+    HeldSiteLists, SITE_LISTS_REFRESH_INTERVAL, SiteListProvider, SiteListSource,
 };
 pub use trustless_artifacts::{VerifiedCidError, fetch_verified_cid, fetch_verified_cid_with_pool};
 pub use types::{
