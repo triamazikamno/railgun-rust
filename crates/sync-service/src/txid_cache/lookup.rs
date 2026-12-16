@@ -150,7 +150,7 @@ pub(crate) fn artifact_bounded_transactions_for_outer_hash(
                 };
             }
             if row.transaction.transaction_hash == transaction_hash {
-                matches.push(row.clone().into());
+                matches.push(row.into());
             }
             expected_index = expected_index.checked_add(1).ok_or_else(|| {
                 TxidPublicCacheError::MetadataMismatch("txid index overflow".to_string())

@@ -204,7 +204,7 @@ impl PendingOutputPoiTentativeAttemptTracker {
         for candidate in candidates {
             let key = candidate.attempt_key();
             self.attempts
-                .insert((reset_generation, key.clone()), candidate.clone());
+                .insert((reset_generation, key), candidate.clone());
         }
     }
 

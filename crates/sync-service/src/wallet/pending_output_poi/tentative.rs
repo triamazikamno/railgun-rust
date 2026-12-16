@@ -213,7 +213,7 @@ pub(in crate::wallet) fn prepare_pending_output_poi_tentative_candidates(
             observation: observation.clone(),
             list_keys,
             derived_blinded_commitment: identity.derived_blinded_commitment,
-            txid_version: record.txid_version.clone(),
+            txid_version: record.txid_version,
             expected_context_fingerprint,
         };
         if !candidates

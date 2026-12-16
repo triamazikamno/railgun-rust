@@ -812,10 +812,10 @@ fn stream_planner_replaces_extends_and_consolidates_superseded_final_tails() {
 
         let plan = plan_from_descriptors(&[old.clone(), new.clone()], &request)
             .expect("plan canonical stream");
-        let reversed_plan = plan_from_descriptors(&[new.clone(), old.clone()], &request)
+        let reversed_plan = plan_from_descriptors(&[new.clone(), old], &request)
             .expect("plan canonical stream from reversed input");
 
-        assert_eq!(required_cids(&plan), vec![new.cid.clone()]);
+        assert_eq!(required_cids(&plan), vec![new.cid]);
         assert_eq!(plan, reversed_plan);
         assert_non_overlapping(&plan.required_current_chunks);
     }

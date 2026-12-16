@@ -123,17 +123,26 @@ pub(crate) struct FilterPushEvent {
     pub(crate) push: Box<proto::filter::MessagePush>,
 }
 
-#[derive(NetworkBehaviour)]
-pub(crate) struct Behaviour {
-    identify: identify::Behaviour,
-    ping: ping::Behaviour,
-    metadata: request_response::Behaviour<protocols::metadata::MetadataCodec>,
-    lightpush: request_response::Behaviour<protocols::lightpush::LightPushCodec>,
-    peer_exchange: request_response::Behaviour<protocols::peer_exchange::PeerExchangeCodec>,
-    filter_subscribe: request_response::Behaviour<protocols::filter::FilterSubscribeCodec>,
-    store_query: request_response::Behaviour<protocols::store::StoreQueryCodec>,
-    filter_push: libp2p_stream::Behaviour,
+// The derive puts its impls beside the struct, so only a module can carry the `allow`.
+#[allow(unreachable_code)]
+mod behaviour {
+    use super::{NetworkBehaviour, identify, ping, protocols, request_response};
+
+    #[derive(NetworkBehaviour)]
+    pub(crate) struct Behaviour {
+        pub(super) identify: identify::Behaviour,
+        pub(super) ping: ping::Behaviour,
+        pub(super) metadata: request_response::Behaviour<protocols::metadata::MetadataCodec>,
+        pub(super) lightpush: request_response::Behaviour<protocols::lightpush::LightPushCodec>,
+        pub(super) peer_exchange:
+            request_response::Behaviour<protocols::peer_exchange::PeerExchangeCodec>,
+        pub(super) filter_subscribe:
+            request_response::Behaviour<protocols::filter::FilterSubscribeCodec>,
+        pub(super) store_query: request_response::Behaviour<protocols::store::StoreQueryCodec>,
+        pub(super) filter_push: libp2p_stream::Behaviour,
+    }
 }
+use behaviour::{Behaviour, BehaviourEvent};
 
 fn new_behaviour(local_key: &identity::Keypair) -> Behaviour {
     Behaviour {
