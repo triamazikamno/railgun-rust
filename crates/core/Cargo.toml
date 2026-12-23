@@ -23,7 +23,6 @@ k256 = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 rmp-serde = { workspace = true }
-rs-poseidon = { git = "https://github.com/codex-storage/rs-poseidon.git", rev = "bdbb8ba2735406e6e7b747abd3bc6711d55370aa" }
 ruint = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
