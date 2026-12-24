@@ -475,6 +475,21 @@ async fn restored_proofs_select_circuits_from_unshield_and_exact_inner_counts() 
         ),
         "the other inner transaction's four inputs must not select the 13x13 key for this 3x3 proof"
     );
+    let mut remined = group.pending[0].clone();
+    remined
+        .observation
+        .as_mut()
+        .expect("observation")
+        .block_number += 1;
+    assert!(
+        saved_pending_context_matches_public_transaction(
+            &plane,
+            &group.cfg,
+            &remined,
+            &[group.list_key]
+        ),
+        "a row cached before the transaction was re-mined in another block still matches"
+    );
     drop(plane);
     drop(store);
     fs::remove_dir_all(root).expect("remove temp db");

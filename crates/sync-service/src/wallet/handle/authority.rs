@@ -109,6 +109,11 @@ impl<'a> WalletPrivateMutationAuthority<'a> {
         Ok(snapshot)
     }
 
+    /// The published UTXOs, pending overlay and scan position, or `None` during a reset.
+    pub(in crate::wallet) fn current_snapshot(&self) -> Option<Arc<WalletCurrentSnapshot>> {
+        self.handle.current_snapshot()
+    }
+
     pub(in crate::wallet) async fn notify_changed_if(&self, changed: bool, label: &'static str) {
         if !changed {
             return;

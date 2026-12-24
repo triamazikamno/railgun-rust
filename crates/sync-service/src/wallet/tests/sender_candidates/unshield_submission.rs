@@ -468,6 +468,14 @@ async fn shield_blocked_refund_retires_spend_only_candidate_without_submission()
         },
     )
     .await;
+    publish_pending_spend(&fixture, Some(&fixture.candidate.source)).await;
+    submit_early(
+        &fixture,
+        &SenderUnshieldAttempts::early(),
+        &supplied_proof(&fixture),
+    )
+    .await;
+
     commit_unshield_only_scan(&fixture).await;
     assert!(fixture.stored_candidate().is_some());
 
@@ -567,6 +575,327 @@ async fn rescanned_unshield_only_spend_recreates_candidate_and_completes_unshiel
     let PartialUnshieldFixture { root_dir, db, .. } = fixture;
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn early_candidate_is_current_only_while_the_wallet_records_its_exact_spend() {
+    let fixture = partial_unshield_fixture(
+        "early-candidate-currency",
+        UnshieldFixtureShape::UnshieldOnly {
+            input_blocked: false,
+        },
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let authority = WalletPrivateMutationAuthority::new(&fixture.handle, 0, &cancel);
+    let spend = &fixture.candidate.source;
+    let moved = UtxoSource {
+        block_number: spend.block_number + 1,
+        ..spend.clone()
+    };
+    let other = source(0xaa);
+    let (below, reached) = (spend.block_number - 1, spend.block_number);
+
+    for (case, pending, confirmed, last_scanned, current) in [
+        ("pending spend", Some(spend), None, below, true),
+        ("confirmed spend", None, Some(spend), reached, true),
+        ("spend moved block", Some(&moved), None, below, false),
+        ("spend gone", None, None, below, false),
+        ("scan found no spend", Some(spend), None, reached, false),
+        (
+            "scan found another spend",
+            Some(spend),
+            Some(&other),
+            reached,
+            false,
+        ),
+    ] {
+        fixture.handle.utxos.write().await[0].spent = confirmed.cloned();
+        fixture
+            .handle
+            .last_scanned
+            .store(last_scanned, Ordering::Relaxed);
+        publish_pending_spend(&fixture, pending).await;
+        assert_eq!(
+            sender_candidate_still_current(
+                &authority,
+                fixture.db.as_ref(),
+                &fixture.cfg,
+                &fixture.candidate,
+                SenderCandidateCurrency::Early,
+            )
+            .await,
+            current,
+            "{case}"
+        );
+    }
+
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn early_submission_sends_one_proof_and_writes_no_private_record() {
+    let fixture = partial_unshield_fixture(
+        "early-unshield-submission",
+        UnshieldFixtureShape::UnshieldOnly {
+            input_blocked: false,
+        },
+    )
+    .await;
+    publish_pending_spend(&fixture, Some(&fixture.candidate.source)).await;
+    let proof = supplied_proof(&fixture);
+    let calls = || fixture.submitter.calls().len();
+
+    let attempts = SenderUnshieldAttempts::early();
+    let started = Instant::now();
+    submit_early(&fixture, &attempts, &proof).await;
+    assert_eq!(calls(), 1);
+    submit_early(&fixture, &attempts, &proof).await;
+    assert_eq!(calls(), 1, "an acknowledged proof is not resent");
+    assert!(
+        attempts.is_waiting_at(fixture.railgun_txid, started + Duration::from_secs(31)),
+        "the retry cap leaves the acknowledged wait alone"
+    );
+
+    // A failure is retried after 30 seconds, not after the usual 10 minutes.
+    let attempts = SenderUnshieldAttempts::early();
+    fixture.submitter.fail_next();
+    let started = Instant::now();
+    submit_early(&fixture, &attempts, &proof).await;
+    let finished = Instant::now();
+    assert_eq!(calls(), 2);
+    assert!(attempts.is_waiting_at(fixture.railgun_txid, started + Duration::from_secs(29)));
+    assert!(!attempts.is_waiting_at(fixture.railgun_txid, finished + Duration::from_secs(30)));
+
+    assert!(fixture.stored_candidate().is_none());
+    assert!(
+        fixture
+            .db
+            .list_pending_output_poi_contexts(fixture.cfg.chain.chain_id, &fixture.cfg.cache_key)
+            .expect("list pending contexts")
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .db
+            .list_output_poi_recoveries(fixture.cfg.chain.chain_id, &fixture.cfg.cache_key)
+            .expect("list output recoveries")
+            .is_empty()
+    );
+
+    commit_unshield_only_scan(&fixture).await;
+    let attempts = SenderUnshieldAttempts::default();
+    Box::pin(run_partial_unshield_maintenance(&fixture, &attempts)).await;
+    Box::pin(process_stored_sender_unshields(
+        &fixture,
+        &attempts,
+        &CancellationToken::new(),
+        proof,
+    ))
+    .await;
+    assert_eq!(
+        calls(),
+        3,
+        "finalized work does not wait for the early retry"
+    );
+
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn unshield_valid_from_its_early_proof_retires_once_final() {
+    let fixture = partial_unshield_fixture(
+        "early-unshield-valid",
+        UnshieldFixtureShape::UnshieldOnly {
+            input_blocked: false,
+        },
+    )
+    .await;
+    publish_pending_spend(&fixture, Some(&fixture.candidate.source)).await;
+    let proof = supplied_proof(&fixture);
+    submit_early(&fixture, &SenderUnshieldAttempts::early(), &proof).await;
+    assert_eq!(fixture.submitter.calls().len(), 1);
+    seed_valid_unshield(&fixture).await;
+    submit_early(&fixture, &SenderUnshieldAttempts::early(), &proof).await;
+    assert_eq!(
+        fixture.submitter.calls().len(),
+        1,
+        "early work skips an unshield that already reads Valid"
+    );
+
+    commit_unshield_only_scan(&fixture).await;
+    assert!(fixture.stored_candidate().is_some());
+    Box::pin(run_partial_unshield_maintenance(
+        &fixture,
+        &SenderUnshieldAttempts::default(),
+    ))
+    .await;
+    assert!(fixture.stored_candidate().is_none());
+
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn routed_early_unshields_are_sent_in_random_order() {
+    for one_transaction in [false, true] {
+        let (mut fixture, candidates, proofs) =
+            three_early_unshields_fixture(one_transaction).await;
+        let mut first_sent = BTreeSet::new();
+        for seed in 0..32 {
+            let routes = RecordingRoutes::new();
+            fixture.routing = Some(routes.routing(seeded_scheduler(seed)));
+            submit_early_candidates(
+                &fixture,
+                candidates.clone(),
+                &SenderUnshieldAttempts::early(),
+                &proofs,
+            )
+            .await;
+            let routed = routes.routes();
+            assert_eq!(routed.len(), 1, "spacing lets one unshield through");
+            assert!(
+                fixture.submitter.calls().is_empty(),
+                "routed proofs never use the shared client"
+            );
+            first_sent.insert(routed[0].transact_sends()[0].0);
+            if first_sent.len() > 1 {
+                break;
+            }
+        }
+        assert!(
+            first_sent.len() > 1,
+            "every seed sent the same unshield first (one_transaction: {one_transaction})"
+        );
+
+        let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+        drop(db);
+        fs::remove_dir_all(root_dir).expect("remove temp db dir");
+    }
+}
+
+/// Three spent unshields with their candidates and proofs: inner transactions of one transaction,
+/// or one in each of three. Each proof has its own TXID merkleroot index.
+async fn three_early_unshields_fixture(
+    one_transaction: bool,
+) -> (
+    PartialUnshieldFixture,
+    Vec<SenderTransactionCandidate>,
+    BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
+) {
+    let root_dir = temp_db_root();
+    let db = Arc::new(
+        DbStore::open(DbConfig {
+            root_dir: root_dir.clone(),
+        })
+        .expect("open db"),
+    );
+    let list_key = FixedBytes::from([0xc0; 32]);
+    let mut cfg = wallet_config(U256::ZERO);
+    cfg.cache_key = test_cache_key("early-unshield-order");
+    let nullifying_key = cfg.scan_keys.nullifying_key;
+
+    let mut wallet_utxos = Vec::new();
+    let mut nullifier_sources = HashMap::new();
+    let mut rows = Vec::new();
+    let mut proofs = BTreeMap::new();
+    for index in 0_u8..3 {
+        let mut input = test_wallet_utxo(u64::from(index));
+        let spend = source(if one_transaction { 0xc1 } else { 0xc1 + index });
+        let nullifier = input.utxo.nullifier(nullifying_key);
+        let row = IndexedRailgunTransaction {
+            id: format!("early_unshield_{index}"),
+            block_number: U64::from(spend.block_number),
+            block_timestamp: U64::from(spend.block_timestamp),
+            transaction_hash: spend.tx_hash,
+            merkle_root: FixedBytes::from([0x22; 32]),
+            nullifiers: vec![nullifier],
+            commitments: vec![U256::from(5)],
+            bound_params_hash: U256::from(2),
+            has_unshield: true,
+            unshield_token: None,
+            unshield_to_address: None,
+            unshield_value: None,
+            utxo_tree_in: U64::from(input.utxo.tree),
+            utxo_tree_out: U64::from(3),
+            utxo_batch_start_position_out: U64::from(index),
+        };
+        proofs.insert(
+            FixedBytes::from(row.railgun_txid().to_be_bytes::<32>()),
+            (u64::from(index), ready_proof(list_key)),
+        );
+        rows.push(row);
+        nullifier_sources.insert((input.utxo.tree, nullifier), spend.clone());
+        input.spent = Some(spend);
+        wallet_utxos.push(input);
+    }
+    let candidates = sender_scan_candidate_inputs(
+        &wallet_utxos,
+        nullifying_key,
+        &nullifier_sources,
+        Vec::new(),
+        &cfg.scan_keys,
+    )
+    .into_iter()
+    .map(|input| {
+        input
+            .into_record(cfg.chain.chain_id, cfg.cache_key.clone())
+            .expect("sender candidate record")
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(candidates.len(), if one_transaction { 1 } else { 3 });
+    seed_txid_artifact(db.as_ref(), &cfg, rows).await;
+
+    let public_data_plane = test_public_data_plane_with_poi_service(&db);
+    // Keep the corpus ready without making anything Valid.
+    let unrelated = FixedBytes::from([0xc9; 32]);
+    let cache = ready_poi_cache(cfg.chain.chain_id, list_key, &[unrelated]);
+    seed_data_plane_poi_cache(&public_data_plane, cfg.chain.chain_id, list_key, cache).await;
+
+    // Early work also accepts a spend the wallet already confirmed, so no overlay is needed.
+    let mut handle = test_wallet_handle(wallet_utxos.clone());
+    handle.cache_key = cfg.cache_key.clone();
+    let fixture = PartialUnshieldFixture {
+        root_dir,
+        db,
+        cfg,
+        list_key,
+        candidate: candidates[0].clone(),
+        railgun_txid: FixedBytes::ZERO,
+        wallet_utxos,
+        handle,
+        public_data_plane,
+        submitter: Arc::new(RecordingPendingOutputPoiSubmitter::default()),
+        routing: None,
+    };
+    (fixture, candidates, proofs)
+}
+
+/// A PPOI list cache ready for proofs, in which only the `valid` commitments are Valid.
+fn ready_poi_cache(chain_id: u64, list_key: FixedBytes<32>, valid: &[FixedBytes<32>]) -> PoiCache {
+    let mut cache = PoiCache::new(PoiCacheIdentity::new(
+        EVM_CHAIN_TYPE,
+        chain_id,
+        DEFAULT_TXID_VERSION,
+        list_key,
+    ));
+    for (blinded_commitment, event_index) in valid.iter().zip(0_u64..) {
+        cache
+            .apply_verified_artifact_events(&[poi::artifacts::SnapshotEvent {
+                event_index,
+                blinded_commitment: blinded_commitment.0,
+                signature: [0_u8; 64],
+                event_type: PoiEventType::Transact,
+            }])
+            .expect("seed local PPOI statuses");
+    }
+    cache.accept_current_roots();
+    cache
 }
 
 /// A public-broadcaster spend paying a broadcaster fee, wallet change and an unshield, or a full
@@ -717,7 +1046,8 @@ async fn partial_unshield_fixture(
 
     let txid_transaction = IndexedRailgunTransaction {
         id: "public_broadcaster_partial_unshield".to_string(),
-        block_number: U64::from(spend_source.block_number),
+        // A cached row can keep its old block after a reorg re-mines the transaction.
+        block_number: U64::from(spend_source.block_number - 1),
         block_timestamp: U64::from(spend_source.block_timestamp),
         transaction_hash: spend_source.tx_hash,
         merkle_root: FixedBytes::from([0x22; 32]),
@@ -733,7 +1063,7 @@ async fn partial_unshield_fixture(
         utxo_batch_start_position_out: U64::from(fee_position),
     };
     let railgun_txid = txid_transaction.railgun_txid();
-    seed_single_txid_artifact(db.as_ref(), &cfg, txid_transaction).await;
+    seed_txid_artifact(db.as_ref(), &cfg, vec![txid_transaction]).await;
     let public_data_plane = test_public_data_plane_with_poi_service(&db);
     let (rows, _) = public_data_plane
         .txid_transactions_for_outer_hash_with_authority(
@@ -750,12 +1080,6 @@ async fn partial_unshield_fixture(
         .expect("load artifact-bounded sender row");
     assert_eq!(rows.len(), 1, "maintenance can see the unshield TXID row");
 
-    let mut cache = PoiCache::new(PoiCacheIdentity::new(
-        EVM_CHAIN_TYPE,
-        cfg.chain.chain_id,
-        DEFAULT_TXID_VERSION,
-        list_key,
-    ));
     let valid_blinded_commitments = match shape {
         UnshieldFixtureShape::OutputsValid => {
             vec![fee_blinded_commitment, change_blinded_commitment]
@@ -765,13 +1089,7 @@ async fn partial_unshield_fixture(
             vec![FixedBytes::from([0xc9; 32])]
         }
         UnshieldFixtureShape::OutputsCovered => {
-            let proofs: PreTransactionPoiMap = BTreeMap::from([(
-                list_key,
-                BTreeMap::from([(
-                    FixedBytes::from([0xc6; 32]),
-                    current_poi_fixture("ppoi_3x3").pre_tx_poi,
-                )]),
-            )]);
+            let proofs = ready_proof(list_key);
             for (byte, output) in [(0xc7, &candidate.outputs[0]), (0xc8, &candidate.outputs[1])] {
                 let mut pending = external_pending_output_record(
                     &cfg,
@@ -805,22 +1123,7 @@ async fn partial_unshield_fixture(
             vec![FixedBytes::from([0xc9; 32])]
         }
     };
-    cache
-        .apply_verified_artifact_events(
-            &valid_blinded_commitments
-                .iter()
-                .zip(0_u64..)
-                .map(
-                    |(blinded_commitment, event_index)| poi::artifacts::SnapshotEvent {
-                        event_index,
-                        blinded_commitment: blinded_commitment.0,
-                        signature: [0_u8; 64],
-                        event_type: PoiEventType::Transact,
-                    },
-                )
-                .collect::<Vec<_>>(),
-        )
-        .expect("seed local PPOI statuses");
+    let mut cache = ready_poi_cache(cfg.chain.chain_id, list_key, &valid_blinded_commitments);
     if matches!(
         shape,
         UnshieldFixtureShape::UnshieldOnly {
@@ -836,7 +1139,6 @@ async fn partial_unshield_fixture(
             }])
             .expect("seed blocked input shield");
     }
-    cache.accept_current_roots();
     seed_data_plane_poi_cache(&public_data_plane, cfg.chain.chain_id, list_key, cache).await;
 
     let mut handle = test_wallet_handle(if unshield_only {
@@ -943,6 +1245,95 @@ async fn seed_valid_unshield(fixture: &PartialUnshieldFixture) {
         }])
         .expect("seed Valid unshield");
     cache.accept_current_roots();
+}
+
+/// A ready-made proof for `list_key`. The fixtures have no prover.
+fn ready_proof(list_key: FixedBytes<32>) -> PreTransactionPoiMap {
+    BTreeMap::from([(
+        list_key,
+        BTreeMap::from([(
+            FixedBytes::from([0xd1; 32]),
+            current_poi_fixture("ppoi_3x3").pre_tx_poi,
+        )]),
+    )])
+}
+
+/// A ready-made proof for the fixture's unshield, keyed by its TXID.
+fn supplied_proof(
+    fixture: &PartialUnshieldFixture,
+) -> BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)> {
+    let proof = ready_proof(fixture.list_key);
+    BTreeMap::from([(fixture.railgun_txid, (0, proof))])
+}
+
+/// Publish a pending overlay in which `source` spends the fixture's input, or nothing does.
+async fn publish_pending_spend(fixture: &PartialUnshieldFixture, source: Option<&UtxoSource>) {
+    let input = &fixture.wallet_utxos[0].utxo;
+    fixture
+        .handle
+        .set_chain_pending_overlay(WalletPendingOverlay {
+            pending_spent: source
+                .into_iter()
+                .map(|source| WalletPendingSpent::from_source(input, source))
+                .collect(),
+            ..WalletPendingOverlay::default()
+        })
+        .await;
+}
+
+/// Run one early job for the fixture's in-memory candidate with `cached_proofs`.
+async fn submit_early(
+    fixture: &PartialUnshieldFixture,
+    attempts: &SenderUnshieldAttempts,
+    cached_proofs: &BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
+) {
+    let candidates = vec![fixture.candidate.clone()];
+    submit_early_candidates(fixture, candidates, attempts, cached_proofs).await;
+}
+
+/// Run one early job for `candidates` with `cached_proofs`.
+async fn submit_early_candidates(
+    fixture: &PartialUnshieldFixture,
+    candidates: Vec<SenderTransactionCandidate>,
+    attempts: &SenderUnshieldAttempts,
+    cached_proofs: &BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
+) {
+    let cancel = CancellationToken::new();
+    let authority = WalletPrivateMutationAuthority::new(&fixture.handle, 0, &cancel);
+    let private_poi = WalletPrivatePoiClients::for_test(
+        authority.remote_authority(),
+        Arc::new(RecordingPoiStatusClient::default()),
+        fixture.submitter.clone(),
+    )
+    .with_submission_routing(
+        fixture.routing.clone(),
+        DeferredForcedSubmissions::default(),
+    );
+    let poi_runtime = test_artifact_poi_runtime();
+    let active_list_keys = [fixture.list_key];
+    let request = OutputPoiRecoveryRequest {
+        authority: &authority,
+        db: fixture.db.as_ref(),
+        cache_store: fixture.db.as_ref(),
+        cfg: &fixture.cfg,
+        public_data_plane: &fixture.public_data_plane,
+        http_client: None,
+        indexed_artifact_source: None,
+        forest: Arc::new(MerkleForest::new()),
+        poi_client: poi_runtime.public_client(),
+        private_poi: &private_poi,
+        poi_runtime: &poi_runtime,
+        active_list_keys: &active_list_keys,
+        wallet_utxos: &fixture.wallet_utxos,
+        force_retry: false,
+    };
+    Box::pin(submit_early_sender_unshields(
+        &request,
+        candidates,
+        attempts,
+        cached_proofs,
+    ))
+    .await;
 }
 
 /// Run one maintenance pass with private commits re-entering a test actor loop.

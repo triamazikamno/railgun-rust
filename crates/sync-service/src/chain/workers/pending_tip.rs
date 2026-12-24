@@ -3,10 +3,13 @@
 use crate::chain::{PendingTipWalletRegistration, WalletScanInputRows};
 
 use super::{
-    Arc, CancellationToken, ChainError, ChainService, DynProvider, Instrument, Provider,
+    Arc, CancellationToken, ChainError, ChainService, Duration, DynProvider, Instrument, Provider,
     PublicScanSource, QueryRpcPool, WalletScanRows, WalletScanRowsPayload, debug, sort_logs, warn,
     watch,
 };
+
+/// Shortest finality window that leaves time to prove and submit an unshield before finality.
+const MIN_EARLY_UNSHIELD_WINDOW: Duration = Duration::from_mins(1);
 
 pub(in crate::chain) fn spawn_pending_tip_loop(
     service: Arc<ChainService>,
@@ -191,6 +194,11 @@ pub(in crate::chain) async fn refresh_pending_tip_overlays(
         .handle
         .request_pending_overlay_rows(
             rows,
+            early_unshields_above(
+                service.chain.block_time,
+                service.chain.finality_depth,
+                safe_head,
+            ),
             registration.reset_generation,
             registration.last_scanned,
         )
@@ -232,4 +240,15 @@ pub(in crate::chain) const fn pending_tip_provider_covers_target(
     target_block: u64,
 ) -> bool {
     provider_head >= target_block
+}
+
+/// The safe head above which wallet unshields get their proof before finality. `None` when the
+/// chain finalizes too soon for that to help.
+pub(in crate::chain) fn early_unshields_above(
+    block_time: Duration,
+    finality_depth: u64,
+    safe_head: u64,
+) -> Option<u64> {
+    let finality_depth = u32::try_from(finality_depth).unwrap_or(u32::MAX);
+    (block_time.saturating_mul(finality_depth) >= MIN_EARLY_UNSHIELD_WINDOW).then_some(safe_head)
 }

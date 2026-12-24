@@ -23,7 +23,7 @@ use crate::wallet::{
 };
 
 use super::unshield::sender_unshield_railgun_txid;
-use super::{QualifiedSenderTransaction, sender_candidate_still_current};
+use super::{QualifiedSenderTransaction, SenderCandidateCurrency, sender_candidate_still_current};
 
 pub(super) struct PreparedSenderCandidateMaterialization {
     pub(super) pending_updates: Vec<PendingOutputPoiContextRecord>,
@@ -50,6 +50,7 @@ pub(super) struct ProvedSenderTransaction {
 pub(super) struct SenderCandidateProver<'p> {
     pub(super) request: &'p OutputPoiRecoveryRequest<'p>,
     pub(super) candidate: &'p SenderTransactionCandidate,
+    pub(super) currency: SenderCandidateCurrency,
     pub(super) wallet_nullifiers: &'p WalletNullifierIndex<'p>,
     pub(super) spending_public_key: [U256; 2],
     pub(super) prover: &'p railgun_wallet::prover::ProverService,
@@ -90,6 +91,7 @@ impl SenderCandidateProver<'_> {
         let Self {
             request,
             candidate,
+            currency,
             wallet_nullifiers,
             spending_public_key,
             proof_source_resolution,
@@ -100,6 +102,7 @@ impl SenderCandidateProver<'_> {
             request.cache_store,
             request.cfg,
             candidate,
+            currency,
         )
         .await
         {
@@ -123,6 +126,7 @@ impl SenderCandidateProver<'_> {
             request.cache_store,
             request.cfg,
             candidate,
+            currency,
         )
         .await
         {
@@ -232,6 +236,7 @@ impl SenderCandidateProver<'_> {
             request.cache_store,
             request.cfg,
             self.candidate,
+            self.currency,
         )
         .await
         {

@@ -36,9 +36,10 @@ use super::pending_output_poi::{
 };
 use super::persist::PoiMaintenanceError;
 use super::sender_candidate_recovery::{
-    SenderCandidatePublicDataFence, SenderCandidateRecoveryRequest, SenderUnshieldAttempts,
-    SenderUnshieldInputs, materialize_sender_transaction_candidates,
-    process_sender_candidate_unshields, sender_unshield_valid_txids,
+    SenderCandidateCurrency, SenderCandidatePublicDataFence, SenderCandidateRecoveryRequest,
+    SenderUnshieldAttempts, SenderUnshieldInputs, materialize_sender_transaction_candidates,
+    process_sender_candidate_unshields, sender_candidate_still_current,
+    sender_unshield_valid_txids, submit_early_sender_unshields,
 };
 use super::test_support::sync_live_poi_event_tail;
 use super::{

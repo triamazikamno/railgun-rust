@@ -66,6 +66,7 @@ async fn wallet_pending_overlay_update_runs_through_actor_mailbox() {
                         sender_scan_outputs: Vec::new(),
                     },
                 ),
+                None,
                 0,
                 100,
             )
@@ -165,6 +166,7 @@ async fn wallet_pending_overlay_rejects_older_job_after_newer_overlay() {
                     sender_scan_outputs: Vec::new(),
                 },
             )),
+            early_unshields_above: None,
             token: newer_token,
             reset_generation: 0,
             last_scanned: 100,
@@ -201,6 +203,7 @@ async fn wallet_pending_overlay_rejects_older_job_after_newer_overlay() {
                     sender_scan_outputs: Vec::new(),
                 },
             )),
+            early_unshields_above: None,
             token: older_token,
             reset_generation: 0,
             last_scanned: 100,

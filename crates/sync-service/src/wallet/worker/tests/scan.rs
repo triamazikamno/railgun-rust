@@ -1,6 +1,6 @@
 use super::*;
 
-fn sender_scan_output(sender: &ViewingKeyData, source: UtxoSource) -> SenderScanOutput {
+pub(super) fn sender_scan_output(sender: &ViewingKeyData, source: UtxoSource) -> SenderScanOutput {
     let receiver =
         ViewingKeyData::from_spending_public_key([9; 32], [U256::from(13), U256::from(14)]);
     let note = Note::new_change(

@@ -304,7 +304,7 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
         utxo_tree_out: U64::from(external_output.tree),
         utxo_batch_start_position_out: U64::from(external_output.position),
     };
-    seed_single_txid_artifact(db.as_ref(), &cfg, txid_transaction).await;
+    seed_txid_artifact(db.as_ref(), &cfg, vec![txid_transaction]).await;
 
     let public_data_plane = test_public_data_plane_with_poi_service(&db);
     for list_key in active_list_keys.iter().copied() {

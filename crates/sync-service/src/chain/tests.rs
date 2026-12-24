@@ -52,9 +52,9 @@ use super::service::{
 use super::workers::{
     ForestStallTracker, HEAD_READ_STAGGER, INDEXED_TAIL_FALLBACK_COOLDOWN, INITIAL_HEAD_DEADLINE,
     IndexedForestSources, IndexedForestTrigger, WalletBackfillSlot,
-    drain_pending_backfill_requests, pending_tip_from_block, pending_tip_provider_covers_target,
-    read_head_bounded, reconcile_retained_acquisition, spawn_head_poller,
-    wallet_lag_fallback_state_for_test,
+    drain_pending_backfill_requests, early_unshields_above, pending_tip_from_block,
+    pending_tip_provider_covers_target, read_head_bounded, reconcile_retained_acquisition,
+    spawn_head_poller, wallet_lag_fallback_state_for_test,
 };
 use super::{
     ChainError, ChainPublicDataPlane, ChainService, CommitmentBatch, ForestMetaCheck,

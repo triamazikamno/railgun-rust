@@ -138,6 +138,17 @@ fn pending_tip_provider_must_cover_target() {
 }
 
 #[test]
+fn early_unshields_need_a_long_enough_finality_window() {
+    let above = |block_secs, finality_depth| {
+        early_unshields_above(Duration::from_secs(block_secs), finality_depth, 1_000)
+    };
+
+    assert_eq!(above(12, 12), Some(1_000));
+    assert_eq!(above(12, 5), Some(1_000), "exactly 60 seconds");
+    assert_eq!(above(2, 10), None);
+}
+
+#[test]
 fn wallet_sync_target_caps_to_debug_block() {
     assert_eq!(wallet_sync_target(1_000, None), 1_000);
     assert_eq!(wallet_sync_target(1_000, Some(900)), 900);

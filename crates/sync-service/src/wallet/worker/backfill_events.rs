@@ -636,6 +636,7 @@ impl WalletActorLoop<'_> {
                 self.accepted_backfill_liveness.clear();
                 self.accepted_indexed_job_liveness.clear();
                 self.pending_output_poi_tentative_attempts.clear();
+                self.early_unshields.clear();
             }
             Ok(Err(err)) => {
                 warn!(?err, cache_key = %self.cfg.cache_key, intent_id, from_block, "failed to persist wallet reset acceptance");

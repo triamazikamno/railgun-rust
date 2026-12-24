@@ -348,7 +348,8 @@ async fn output_poi_recovery_chunk_uses_public_row_and_sender_candidate_without_
         transaction: TxidPublicCacheTransaction {
             id: "12".to_string(),
             transaction_hash: source.tx_hash,
-            block_number: source.block_number,
+            // Cached before a reorg re-mined the transaction in the wallet's source block.
+            block_number: source.block_number - 1,
             block_timestamp: source.block_timestamp,
             nullifiers: vec![input.utxo.nullifier(scan_keys.nullifying_key)],
             commitments: vec![

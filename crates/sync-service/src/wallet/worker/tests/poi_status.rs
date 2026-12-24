@@ -14,7 +14,7 @@ fn test_poi_artifact_source_config() -> PoiArtifactSourceConfig {
     }
 }
 
-fn test_artifact_poi_runtime() -> WalletPoiRuntime {
+pub(super) fn test_artifact_poi_runtime() -> WalletPoiRuntime {
     WalletPoiRuntime::from_policy(
         &GlobalPoiPolicy::IndexedArtifacts {
             artifact_source: test_poi_artifact_source_config(),
@@ -27,7 +27,7 @@ fn test_artifact_poi_runtime() -> WalletPoiRuntime {
     )
 }
 
-fn test_public_data_plane_with_poi_service(db: &Arc<DbStore>) -> ChainPublicDataPlane {
+pub(super) fn test_public_data_plane_with_poi_service(db: &Arc<DbStore>) -> ChainPublicDataPlane {
     ChainPublicDataPlane::new(Arc::clone(db), Arc::new(AtomicU64::new(0))).with_poi_cache_service(
         Arc::new(
             crate::poi_cache::PoiCacheService::new(

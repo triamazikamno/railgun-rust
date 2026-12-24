@@ -666,6 +666,7 @@ async fn wallet_reset_commit_clears_stale_pending_overlay() {
                         sender_scan_outputs: Vec::new(),
                     },
                 ),
+                None,
                 0,
                 120,
             )

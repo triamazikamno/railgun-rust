@@ -197,6 +197,8 @@ impl WalletIndexedCatchUpLease {
 #[derive(Debug)]
 pub(super) struct WalletPendingOverlayRequest {
     pub(super) update: WalletPendingOverlayUpdate,
+    /// Wallet unshields above this block get their proof before finality. `None` turns that off.
+    pub(super) early_unshields_above: Option<u64>,
     pub(super) token: WalletSyncToken,
     pub(super) reset_generation: u64,
     pub(super) last_scanned: u64,
@@ -696,6 +698,7 @@ impl WalletHandle {
     async fn request_pending_overlay_update(
         &self,
         update: WalletPendingOverlayUpdate,
+        early_unshields_above: Option<u64>,
         reset_generation: u64,
         last_scanned: u64,
     ) -> bool {
@@ -703,6 +706,7 @@ impl WalletHandle {
         self.pending_overlay_tx
             .send(WalletPendingOverlayRequest {
                 update,
+                early_unshields_above,
                 token,
                 reset_generation,
                 last_scanned,
@@ -714,11 +718,13 @@ impl WalletHandle {
     pub(crate) async fn request_pending_overlay_rows(
         &self,
         rows: WalletScanRows,
+        early_unshields_above: Option<u64>,
         reset_generation: u64,
         last_scanned: u64,
     ) -> bool {
         self.request_pending_overlay_update(
             WalletPendingOverlayUpdate::PublicRows(rows),
+            early_unshields_above,
             reset_generation,
             last_scanned,
         )
@@ -732,6 +738,7 @@ impl WalletHandle {
     ) -> bool {
         self.request_pending_overlay_update(
             WalletPendingOverlayUpdate::Clear,
+            None,
             reset_generation,
             last_scanned,
         )

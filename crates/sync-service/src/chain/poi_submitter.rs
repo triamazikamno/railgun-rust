@@ -202,6 +202,15 @@ impl ChainPoiSubmitterHandle {
         }
     }
 
+    /// [`Self::detached_for_test`] on a chain that sends transact proofs over `routing`.
+    #[cfg(test)]
+    pub(crate) fn detached_with_routing_for_test(routing: PoiSubmissionRouting) -> Self {
+        Self {
+            routing: Some(routing),
+            ..Self::detached_for_test()
+        }
+    }
+
     /// Spawns a driver for `chain_id` that sends through `transport`.
     #[cfg(test)]
     pub(crate) fn spawn_for_test(

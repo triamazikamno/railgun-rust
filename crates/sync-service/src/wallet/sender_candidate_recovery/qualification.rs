@@ -208,11 +208,8 @@ impl SenderCandidateQualifier<'_> {
             SenderRowQualification::WalletAuthored => {}
         }
         let transaction = &row.transaction;
-        if (transaction.transaction_hash, transaction.block_number)
-            != (
-                self.candidate.source.tx_hash,
-                self.candidate.source.block_number,
-            )
+        // No block number check: a cached row can keep the old one after a reorg re-mines it.
+        if transaction.transaction_hash != self.candidate.source.tx_hash
             || transaction.utxo_tree_in > u64::from(u32::MAX)
         {
             return Err(());

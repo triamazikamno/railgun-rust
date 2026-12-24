@@ -1,11 +1,12 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::wallet::handle::WalletPendingOverlayRequest;
-use railgun_wallet::scan::CommitmentObservation;
+use railgun_wallet::scan::{CommitmentObservation, SenderScanOutput};
 
 impl WalletActorLoop<'_> {
     /// Publishes a chain pending overlay update, then schedules tentative PPOI
-    /// submissions for the commitments it observed.
+    /// submissions for the commitments it observed and early submissions for the
+    /// unshields it shows.
     pub(super) async fn handle_pending_overlay(&mut self, request: WalletPendingOverlayRequest) {
         let current_reset_generation = self.actor_state.reset_generation();
         if !self.accept_pending_overlay(&request, current_reset_generation) {
@@ -13,7 +14,8 @@ impl WalletActorLoop<'_> {
         }
         self.pending_output_poi_tentative_attempts
             .clear_generation(current_reset_generation);
-        let Some(tentative_observations) = self
+        let early_unshields_above = request.early_unshields_above;
+        let Some((tentative_observations, sender_outputs)) = self
             .publish_pending_overlay(request, current_reset_generation)
             .await
         else {
@@ -22,6 +24,7 @@ impl WalletActorLoop<'_> {
         if !tentative_observations.is_empty() {
             self.schedule_tentative_pending_output_pois(&tentative_observations);
         }
+        self.schedule_early_unshields(early_unshields_above, sender_outputs);
     }
 
     /// Accepts an overlay update only when it matches the actor's current view.
@@ -57,12 +60,13 @@ impl WalletActorLoop<'_> {
 
     /// Builds and publishes the overlay under a mutation permit, retiring the request's
     /// job either way. Returns the commitment observations to schedule tentative
-    /// submissions for, or `None` when the update was dropped.
+    /// submissions for and the sender outputs beside them, or `None` when the update was
+    /// dropped.
     async fn publish_pending_overlay(
         &mut self,
         request: WalletPendingOverlayRequest,
         current_reset_generation: u64,
-    ) -> Option<Vec<CommitmentObservation>> {
+    ) -> Option<(Vec<CommitmentObservation>, Vec<SenderScanOutput>)> {
         let authority = WalletPrivateMutationAuthority::new(
             &self.worker_handle,
             current_reset_generation,
@@ -89,6 +93,7 @@ impl WalletActorLoop<'_> {
             return None;
         }
         let mut tentative_observations = Vec::new();
+        let mut sender_outputs = Vec::new();
         let mut overlay = match request.update {
             WalletPendingOverlayUpdate::Clear => {
                 self.pending_output_poi_tentative_attempts.clear();
@@ -97,6 +102,7 @@ impl WalletActorLoop<'_> {
             WalletPendingOverlayUpdate::PublicRows(rows) => {
                 let mut delta = log_delta_for_rows(rows.payload, &self.cfg);
                 tentative_observations = std::mem::take(&mut delta.commitment_observations);
+                sender_outputs = std::mem::take(&mut delta.sender_scan_outputs);
                 let reset_generation = self.actor_state.reset_generation();
                 self.pending_output_poi_tentative_attempts
                     .prune_for_observations(reset_generation, &tentative_observations);
@@ -124,7 +130,7 @@ impl WalletActorLoop<'_> {
             debug!(?reason, cache_key = %self.cfg.cache_key, "pending overlay revision publication rejected");
         }
         job.retire(&mut self.actor_state);
-        Some(tentative_observations)
+        Some((tentative_observations, sender_outputs))
     }
 
     /// Reserves tentative PPOI candidates for newly observed commitments and starts a

@@ -54,6 +54,7 @@ use tokio::task::{JoinHandle, JoinSet};
 mod actor_loop;
 mod backfill_events;
 mod commit;
+mod early_unshield;
 mod indexed_catch_up;
 mod live_logs;
 mod local_pending_spent;
@@ -73,6 +74,7 @@ use commit::{
     reset_replay_from_block, reset_result_after_accept, signal_restored_reset_attempt,
     validate_restored_pending_reset,
 };
+use early_unshield::EarlyUnshieldState;
 use local_pending_spent::{
     clear_local_pending_spent, mark_local_pending_spent, prune_local_pending_spent,
     wait_for_local_pending_spent_expiry,
@@ -187,6 +189,8 @@ enum WalletRemoteDone {
         credential: WalletActorCredential,
         result: PendingOutputPoiTentativeSubmissionResult,
     },
+    /// The early unshield job ended, whatever its outcome.
+    EarlyUnshields,
 }
 
 /// Background POI jobs started by the wallet actor.
@@ -447,6 +451,7 @@ async fn run_wallet_actor(mut start: WalletActorStart) {
         maintenance_observation: start.maintenance_observation,
         // Tentative attempts are actor-lifetime only; safe-head maintenance never consults this set.
         pending_output_poi_tentative_attempts: PendingOutputPoiTentativeAttemptTracker::default(),
+        early_unshields: EarlyUnshieldState::new(),
         poi_corpus_handle: start.poi_corpus.handle,
         live_rx: start.live_rx,
         poi_corpus_revision_rx: start.poi_corpus.revision_rx,

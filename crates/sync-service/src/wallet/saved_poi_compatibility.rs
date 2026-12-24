@@ -476,9 +476,9 @@ pub(super) fn saved_pending_context_matches_public_transaction(
         + u128::from(observation.output_position);
     let mut matching = rows.iter().filter(|row| {
         let transaction = &row.transaction;
-        (transaction.transaction_hash, transaction.block_number)
-            == (observation.tx_hash, observation.block_number)
-            && transaction.utxo_tree_in == context.utxo_tree_in
+        // The lookup matched the outer hash. The block number is not compared, since a cached row
+        // can keep the old one after a reorg re-mines it.
+        transaction.utxo_tree_in == context.utxo_tree_in
             && broadcaster_core::transact::compute_railgun_txid_parts(
                 &transaction.nullifiers,
                 &transaction.commitments,

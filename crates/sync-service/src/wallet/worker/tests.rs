@@ -59,6 +59,7 @@ use crate::wallet::pending_output_poi::{
 use crate::wallet::{EVM_CHAIN_TYPE, WalletActorLifecycle};
 
 mod backfill;
+mod early_unshield;
 mod jobs;
 mod lifecycle;
 mod mailbox;

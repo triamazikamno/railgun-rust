@@ -460,9 +460,8 @@ pub(in crate::wallet) async fn build_output_poi_recovery_chunk_from_public_rows(
     let matches = rows
         .iter()
         .filter_map(|row| {
-            if row.transaction.transaction_hash != candidate.utxo.source.tx_hash
-                || row.transaction.block_number != candidate.utxo.source.block_number
-            {
+            // No block number check: a cached row can keep the old one after a reorg re-mines it.
+            if row.transaction.transaction_hash != candidate.utxo.source.tx_hash {
                 return None;
             }
             let output_index = row

@@ -12,7 +12,7 @@ use crate::wallet::{
     SenderTransactionCandidateSpend, Utxo, UtxoCommitmentKind, UtxoPoiMetadata, WalletUtxo,
 };
 
-use super::sender_candidate_still_current;
+use super::{SenderCandidateCurrency, sender_candidate_still_current};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SenderCandidateLocalClassification {
@@ -381,6 +381,7 @@ pub(super) async fn sender_candidate_coverage(
         request.cache_store,
         request.cfg,
         candidate,
+        SenderCandidateCurrency::Stored,
     )
     .await
     {

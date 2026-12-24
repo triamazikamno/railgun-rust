@@ -15,7 +15,9 @@ pub(super) use head::{read_head_bounded, spawn_head_poller, untried_provider};
 mod pending_tip;
 pub(super) use pending_tip::spawn_pending_tip_loop;
 #[cfg(test)]
-pub(super) use pending_tip::{pending_tip_from_block, pending_tip_provider_covers_target};
+pub(super) use pending_tip::{
+    early_unshields_above, pending_tip_from_block, pending_tip_provider_covers_target,
+};
 
 mod lag_fallback;
 pub(super) use lag_fallback::spawn_wallet_lag_fallback_loop;

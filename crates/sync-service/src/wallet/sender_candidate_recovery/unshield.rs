@@ -25,15 +25,21 @@ use crate::wallet::{
 
 use super::materialization::SenderCandidateProver;
 use super::{
-    QualifiedSenderTransaction, SenderCandidatePublicDataFence, SenderCandidateRecoveryReport,
-    sender_candidate_still_current, track_sender_candidate,
+    QualifiedSenderTransaction, SenderCandidateCurrency, SenderCandidatePublicDataFence,
+    SenderCandidateRecoveryReport, sender_candidate_still_current, track_sender_candidate,
 };
+
+/// Longest retry wait for an unshield that is not final yet; the usual transient wait outlasts
+/// most finality windows.
+const EARLY_UNSHIELD_MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// In-memory unshield submission pacing keyed by Railgun TXID, kept for the actor lifetime.
 #[derive(Clone, Default)]
-pub(crate) struct SenderUnshieldAttempts(
-    Arc<std::sync::Mutex<BTreeMap<FixedBytes<32>, SenderUnshieldAttempt>>>,
-);
+pub(crate) struct SenderUnshieldAttempts {
+    attempts: Arc<std::sync::Mutex<BTreeMap<FixedBytes<32>, SenderUnshieldAttempt>>>,
+    /// Cap on the wait after a retryable failure or a deferral.
+    max_retry_after: Option<Duration>,
+}
 
 impl fmt::Debug for SenderUnshieldAttempts {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,6 +63,14 @@ enum SenderUnshieldAttemptOutcome {
 }
 
 impl SenderUnshieldAttempts {
+    /// Pacing for unshields that are not final yet, separate from the finalized work's.
+    pub(in crate::wallet) fn early() -> Self {
+        Self {
+            max_retry_after: Some(EARLY_UNSHIELD_MAX_RETRY_AFTER),
+            ..Self::default()
+        }
+    }
+
     fn waiting(
         &self,
         txid: FixedBytes<32>,
@@ -66,7 +80,7 @@ impl SenderUnshieldAttempts {
         if force {
             return None;
         }
-        let attempts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
         attempts
             .get(&txid)
             .filter(|attempt| now < attempt.next_attempt_at)
@@ -79,28 +93,37 @@ impl SenderUnshieldAttempts {
         outcome: SenderUnshieldAttemptOutcome,
         retry_after: Duration,
     ) {
+        let retry_after = match (outcome, self.max_retry_after) {
+            (SenderUnshieldAttemptOutcome::Retrying, Some(max)) => retry_after.min(max),
+            _ => retry_after,
+        };
         let attempt = SenderUnshieldAttempt {
             next_attempt_at: Instant::now() + retry_after,
             outcome,
         };
-        self.0
+        self.attempts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(txid, attempt);
     }
 
     pub(super) fn retain(&self, live: &BTreeSet<FixedBytes<32>>) {
-        self.0
+        self.attempts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|txid, _| live.contains(txid));
     }
 
     #[cfg(test)]
+    pub(in crate::wallet) fn is_waiting_at(&self, txid: FixedBytes<32>, now: Instant) -> bool {
+        self.waiting(txid, now, false).is_some()
+    }
+
+    #[cfg(test)]
     pub(in crate::wallet) fn expire_all(&self) {
         let now = Instant::now();
         for attempt in self
-            .0
+            .attempts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values_mut()
@@ -347,7 +370,7 @@ pub(in crate::wallet) async fn process_sender_candidate_unshields(
         wallet_nullifiers,
         public_data_fence,
         proof_source_resolution,
-        mut cached_proofs,
+        cached_proofs,
     } = inputs;
     let stored = sender_candidate_unshield_txids(&candidate);
     let Some(valid) = valid else {
@@ -363,6 +386,7 @@ pub(in crate::wallet) async fn process_sender_candidate_unshields(
         request,
         report,
         attempts,
+        currency: SenderCandidateCurrency::Stored,
         qualified,
         wallet_nullifiers,
         public_data_fence,
@@ -382,13 +406,8 @@ pub(in crate::wallet) async fn process_sender_candidate_unshields(
     let Some(candidate) = run.complete(candidate, &completed).await else {
         return;
     };
-    let unresolved = request.private_poi.submission_order(
-        target.difference(&valid).copied().collect::<Vec<_>>(),
-        |_| 1,
-    );
-    for txid in unresolved {
-        run.submit(&candidate, &mut cached_proofs, txid).await;
-    }
+    let unresolved = target.difference(&valid).copied().collect();
+    run.submit_all(&candidate, cached_proofs, unresolved).await;
     debug!(
         chain_id = request.cfg.chain.chain_id,
         eligible = eligible.len(),
@@ -398,6 +417,46 @@ pub(in crate::wallet) async fn process_sender_candidate_unshields(
         waiting = run.waiting,
         "sender candidate unshield work processed"
     );
+}
+
+/// Submit the unresolved unshields of a candidate that is not stored, changing no private record.
+pub(super) async fn submit_early_sender_candidate_unshields(
+    request: &OutputPoiRecoveryRequest<'_>,
+    report: &mut SenderCandidateRecoveryReport,
+    attempts: &SenderUnshieldAttempts,
+    live: &mut BTreeSet<FixedBytes<32>>,
+    inputs: SenderUnshieldInputs<'_>,
+) {
+    let SenderUnshieldInputs {
+        candidate,
+        eligible,
+        valid,
+        qualified,
+        wallet_nullifiers,
+        public_data_fence,
+        proof_source_resolution,
+        cached_proofs,
+    } = inputs;
+    live.extend(eligible.iter().copied());
+    let Some(valid) = valid else {
+        return;
+    };
+    let mut run = SenderUnshieldRun {
+        request,
+        report,
+        attempts,
+        currency: SenderCandidateCurrency::Early,
+        qualified,
+        wallet_nullifiers,
+        public_data_fence,
+        proof_source_resolution,
+        candidate_id: candidate.semantic_id(),
+        eligible_count: u64::try_from(eligible.len()).unwrap_or(u64::MAX),
+        submitted: 0,
+        waiting: 0,
+    };
+    let unresolved = eligible.difference(&valid).copied().collect();
+    run.submit_all(&candidate, cached_proofs, unresolved).await;
 }
 
 fn record_sender_unshield_failure(
@@ -430,6 +489,7 @@ struct SenderUnshieldRun<'r> {
     request: &'r OutputPoiRecoveryRequest<'r>,
     report: &'r mut SenderCandidateRecoveryReport,
     attempts: &'r SenderUnshieldAttempts,
+    currency: SenderCandidateCurrency,
     qualified: &'r [QualifiedSenderTransaction],
     wallet_nullifiers: &'r WalletNullifierIndex<'r>,
     public_data_fence: &'r SenderCandidatePublicDataFence,
@@ -568,6 +628,19 @@ impl<'r> SenderUnshieldRun<'r> {
         Some(next)
     }
 
+    /// Submits each of the `unresolved` TXIDs in submission order.
+    async fn submit_all(
+        &mut self,
+        candidate: &SenderTransactionCandidate,
+        mut cached_proofs: BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
+        unresolved: Vec<FixedBytes<32>>,
+    ) {
+        let unresolved = self.request.private_poi.submission_order(unresolved, |_| 1);
+        for txid in unresolved {
+            self.submit(candidate, &mut cached_proofs, txid).await;
+        }
+    }
+
     /// Proves and submits one unresolved unshield TXID, unless an earlier attempt still paces it.
     async fn submit(
         &mut self,
@@ -699,6 +772,7 @@ impl<'r> SenderUnshieldRun<'r> {
                 let candidate_prover = SenderCandidateProver {
                     request: self.request,
                     candidate,
+                    currency: self.currency,
                     wallet_nullifiers: self.wallet_nullifiers,
                     spending_public_key,
                     prover,
@@ -729,6 +803,7 @@ impl<'r> SenderUnshieldRun<'r> {
     ) -> Result<bool, RecoveryFailure> {
         let Self {
             request,
+            currency,
             public_data_fence,
             ..
         } = *self;
@@ -753,6 +828,7 @@ impl<'r> SenderUnshieldRun<'r> {
                                         request.cache_store,
                                         request.cfg,
                                         candidate,
+                                        currency,
                                     )
                                     .await,
                             )

@@ -11,7 +11,7 @@ pub(super) fn wallet_poi_refresh_interval_with_period(period: Duration) -> tokio
     interval
 }
 
-const POI_MAINTENANCE_WATCHDOG: Duration = Duration::from_mins(5);
+pub(super) const POI_MAINTENANCE_WATCHDOG: Duration = Duration::from_mins(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PoiMaintenanceAbortReason {

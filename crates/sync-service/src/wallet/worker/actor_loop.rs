@@ -6,15 +6,15 @@ use super::poi_maintenance::current_ppoi_workflow_status_for_candidate_report;
 use super::{
     AcceptedBackfillOwnerDropped, AcceptedIndexedJobOwnerDropped, Arc, BackfillEvent,
     BackfillRequest, CancellationToken, ChainPoiSubmitterHandle, ChainPublicDataPlane, DbStore,
-    FixedBytes, FuturesUnordered, IndexedArtifactSourceConfig, Instant, MerkleForest,
-    PendingOutputPoiContextIntent, PendingOutputPoiTentativeAttemptTracker, PendingWalletReset,
-    PoiCorpusRevision, PoiMaintenanceController, PoiMaintenanceOutcome, PoiRemoteJobKey,
-    PoiRpcClient, PublicPoiCorpusHandle, RwLock, SenderCandidateRecoveryReport, SharedLogBatch,
-    WalletActorCredential, WalletActorState, WalletBackfillDoneOutcome, WalletBackfillGrant,
-    WalletBackfillRejectReason, WalletCacheError, WalletCacheStore, WalletCheckpointMutation,
-    WalletConfig, WalletHandle, WalletLiveMetadataFlush, WalletObservationPublisher,
-    WalletPendingSpentMarkOutcome, WalletPersistState, WalletPoiJobTracker,
-    WalletPoiRefreshSelection, WalletPoiRuntime, WalletPrivateApplyClient,
+    EarlyUnshieldState, FixedBytes, FuturesUnordered, IndexedArtifactSourceConfig, Instant,
+    MerkleForest, PendingOutputPoiContextIntent, PendingOutputPoiTentativeAttemptTracker,
+    PendingWalletReset, PoiCorpusRevision, PoiMaintenanceController, PoiMaintenanceOutcome,
+    PoiRemoteJobKey, PoiRpcClient, PublicPoiCorpusHandle, RwLock, SenderCandidateRecoveryReport,
+    SharedLogBatch, WalletActorCredential, WalletActorState, WalletBackfillDoneOutcome,
+    WalletBackfillGrant, WalletBackfillRejectReason, WalletCacheError, WalletCacheStore,
+    WalletCheckpointMutation, WalletConfig, WalletHandle, WalletLiveMetadataFlush,
+    WalletObservationPublisher, WalletPendingSpentMarkOutcome, WalletPersistState,
+    WalletPoiJobTracker, WalletPoiRefreshSelection, WalletPoiRuntime, WalletPrivateApplyClient,
     WalletPrivateApplyRequest, WalletPrivateMutationAuthority, WalletPrivateRequest,
     WalletPrivateRequestError, WalletProgressPersist, WalletRemoteDone, WalletResetCommitOutcome,
     WalletResetCommitRequest, WalletResetReplayPlan, WalletResetRewindOutcome, WalletSyncToken,
@@ -63,6 +63,7 @@ pub(super) struct WalletActorLoop<'a> {
     pub(super) poi_status_client: Option<&'a PoiRpcClient>,
     pub(super) maintenance_observation: Arc<WalletObservationPublisher>,
     pub(super) pending_output_poi_tentative_attempts: PendingOutputPoiTentativeAttemptTracker,
+    pub(super) early_unshields: EarlyUnshieldState,
     pub(super) poi_corpus_handle: Option<PublicPoiCorpusHandle>,
     /// Live log batches; a committed reset rewind replaces the subscription.
     pub(super) live_rx: broadcast::Receiver<SharedLogBatch>,
@@ -504,6 +505,8 @@ impl WalletActorLoop<'_> {
                 self.handle_tentative_pending_output_poi_result(credential, result)
                     .await;
             }
+            // No credential check: a stale job must still free the slot.
+            WalletRemoteDone::EarlyUnshields => self.early_unshields.finished(Instant::now()),
         }
     }
 

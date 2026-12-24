@@ -27,7 +27,7 @@ pub(super) use unshield::{
 use unshield::{
     corpus_shield_blocked_unshield_inputs, eligible_sender_unshield_txids,
     sender_candidate_unshield_txids, sender_candidate_with_unshield_work,
-    unresolved_sender_unshield_txids,
+    submit_early_sender_candidate_unshields, unresolved_sender_unshield_txids,
 };
 
 pub(super) struct SenderCandidateRecoveryRequest<'a> {
@@ -210,14 +210,6 @@ pub(super) async fn materialize_sender_transaction_candidates(
         force_retry = output_request.force_retry,
         "sender candidate recovery scan started"
     );
-    let cache_key = PublicTxidCacheKey::new(
-        ChainScope {
-            chain_type: ChainType::Evm,
-            chain_id: output_request.cfg.chain.chain_id,
-            railgun_contract: output_request.cfg.chain.contract,
-        },
-        DEFAULT_TXID_VERSION,
-    );
     // Built on first qualification: candidates still awaiting public data need no nullifiers.
     let wallet_nullifier_index = OnceLock::new();
     // Weighted by unshield count, so that with the per-candidate shuffle the
@@ -232,7 +224,7 @@ pub(super) async fn materialize_sender_transaction_candidates(
         unshield_attempts,
         report,
         live_unshields,
-        cache_key,
+        cache_key: sender_candidate_txid_cache_key(output_request.cfg),
         public_txid_cache_refreshed: None,
         wallet_nullifier_index: &wallet_nullifier_index,
     };
@@ -240,6 +232,51 @@ pub(super) async fn materialize_sender_transaction_candidates(
         scan.recover(candidate).await;
     }
     scan.finish()
+}
+
+/// Proves and submits eligible unshields of candidates that are not final yet. Writes no
+/// wallet-private record; finalized recovery owns all durable work.
+///
+/// `cached_proofs` are ready-made proofs keyed by TXID, empty in production.
+pub(super) async fn submit_early_sender_unshields(
+    request: &OutputPoiRecoveryRequest<'_>,
+    candidates: Vec<SenderTransactionCandidate>,
+    attempts: &SenderUnshieldAttempts,
+    cached_proofs: &BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
+) {
+    let candidate_count = candidates.len();
+    let wallet_nullifier_index = OnceLock::new();
+    let mut scan = SenderCandidateScan {
+        request,
+        unshield_attempts: attempts,
+        report: SenderCandidateRecoveryReport::default(),
+        live_unshields: BTreeSet::new(),
+        cache_key: sender_candidate_txid_cache_key(request.cfg),
+        public_txid_cache_refreshed: None,
+        wallet_nullifier_index: &wallet_nullifier_index,
+    };
+    for candidate in request.private_poi.submission_order(candidates, |_| 1) {
+        scan.submit_early_unshields(candidate, cached_proofs).await;
+    }
+    attempts.retain(&scan.live_unshields);
+    debug!(
+        chain_id = request.cfg.chain.chain_id,
+        candidates = candidate_count,
+        awaiting_validation = scan.report.unshield_awaiting_validation,
+        retrying = scan.report.retrying,
+        "early sender unshield submission complete"
+    );
+}
+
+fn sender_candidate_txid_cache_key(cfg: &WalletConfig) -> PublicTxidCacheKey {
+    PublicTxidCacheKey::new(
+        ChainScope {
+            chain_type: ChainType::Evm,
+            chain_id: cfg.chain.chain_id,
+            railgun_contract: cfg.chain.contract,
+        },
+        DEFAULT_TXID_VERSION,
+    )
 }
 
 /// One sender candidate recovery scan: the request, the report it builds and the caches its
@@ -330,6 +367,30 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
         } else {
             self.recover_owned_outputs(candidate, coverage, work).await;
         }
+    }
+
+    /// Qualify one candidate that is not stored and submit its unresolved unshields.
+    async fn submit_early_unshields(
+        &mut self,
+        candidate: SenderTransactionCandidate,
+        cached_proofs: &BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
+    ) {
+        let Some((proof_source_resolution, qualified)) =
+            self.qualify_or_wait(&candidate, None, 1).await
+        else {
+            return;
+        };
+        let work = self
+            .qualified_recovery(&candidate, &proof_source_resolution, &qualified)
+            .await;
+        submit_early_sender_candidate_unshields(
+            self.request,
+            &mut self.report,
+            self.unshield_attempts,
+            &mut self.live_unshields,
+            work.into_unshield_inputs(candidate, cached_proofs.clone()),
+        )
+        .await;
     }
 
     /// Resolve the proof source and qualify the candidate from public rows. A candidate that
@@ -662,6 +723,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
         let candidate_prover = SenderCandidateProver {
             request,
             candidate,
+            currency: SenderCandidateCurrency::Stored,
             wallet_nullifiers: work.wallet_nullifiers,
             spending_public_key,
             prover,
@@ -707,6 +769,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
                 request.cache_store,
                 request.cfg,
                 candidate,
+                SenderCandidateCurrency::Stored,
             )
             .await
     }
@@ -820,11 +883,21 @@ fn track_sender_candidate(
     }
 }
 
+/// The wallet state a sender candidate must match to stay current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SenderCandidateCurrency {
+    /// The stored candidate and its confirmed spends.
+    Stored,
+    /// Its spends alone, pending or confirmed. The candidate is not stored.
+    Early,
+}
+
 pub(super) async fn sender_candidate_still_current(
     authority: &WalletPrivateMutationAuthority<'_>,
     cache_store: &dyn WalletCacheStore,
     cfg: &WalletConfig,
     candidate: &SenderTransactionCandidate,
+    currency: SenderCandidateCurrency,
 ) -> bool {
     if authority.revalidate().is_err()
         || candidate.chain_id != cfg.chain.chain_id
@@ -832,6 +905,23 @@ pub(super) async fn sender_candidate_still_current(
     {
         return false;
     }
+    let matches = match currency {
+        SenderCandidateCurrency::Stored => {
+            stored_sender_candidate_matches(authority, cache_store, cfg, candidate).await
+        }
+        SenderCandidateCurrency::Early => authority
+            .current_snapshot()
+            .is_some_and(|snapshot| early_sender_candidate_matches_snapshot(candidate, &snapshot)),
+    };
+    matches && authority.revalidate().is_ok()
+}
+
+async fn stored_sender_candidate_matches(
+    authority: &WalletPrivateMutationAuthority<'_>,
+    cache_store: &dyn WalletCacheStore,
+    cfg: &WalletConfig,
+    candidate: &SenderTransactionCandidate,
+) -> bool {
     let Ok(snapshot) = authority.wallet_utxos().await else {
         return false;
     };
@@ -845,7 +935,34 @@ pub(super) async fn sender_candidate_still_current(
     ) else {
         return false;
     };
-    candidates_match(candidate, &current) && authority.revalidate().is_ok()
+    candidates_match(candidate, &current)
+}
+
+/// Whether the wallet records every candidate spend with the candidate's source. A scan commit
+/// leaves pending spends in place, so once the scan reaches the source block only a confirmed
+/// spend counts.
+fn early_sender_candidate_matches_snapshot(
+    candidate: &SenderTransactionCandidate,
+    snapshot: &WalletCurrentSnapshot,
+) -> bool {
+    let source = &candidate.source;
+    candidate.wallet_spends.iter().all(|spend| {
+        let Some(wallet_utxo) = snapshot.utxos.iter().find(|wallet_utxo| {
+            wallet_utxo.utxo.tree == spend.tree
+                && wallet_utxo.utxo.position == spend.position
+                && wallet_utxo.utxo.poi.commitment == spend.commitment
+        }) else {
+            return false;
+        };
+        if let Some(spent) = &wallet_utxo.spent {
+            return spent == source;
+        }
+        source.block_number > snapshot.last_scanned
+            && snapshot
+                .pending_overlay
+                .pending_spent
+                .contains(&WalletPendingSpent::from_source(&wallet_utxo.utxo, source))
+    })
 }
 
 pub(super) fn sender_candidate_matches_wallet_snapshot(
