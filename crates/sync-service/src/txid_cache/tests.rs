@@ -31,11 +31,12 @@ use merkletree::tree::DenseMerkleTree;
 use multihash_codetable::{Code, MultihashDigest};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -125,6 +126,22 @@ fn indexed_transaction(
 
 fn public_txid_response(transactions: &[IndexedRailgunTransaction]) -> String {
     serde_json::json!({ "data": { "transactions": transactions } }).to_string()
+}
+
+fn cached_transaction_hashes(
+    manifest: &super::TxidPublicCacheManifest,
+    db: &DbStore,
+    txid_indexes: RangeInclusive<u64>,
+) -> Vec<FixedBytes<32>> {
+    txid_indexes
+        .map(|txid_index| {
+            row_for_txid_index(manifest, db, txid_index)
+                .expect("read cached row")
+                .expect("cached row present")
+                .transaction
+                .transaction_hash
+        })
+        .collect()
 }
 
 fn fixed_bytes_from_u256(value: U256) -> FixedBytes<32> {

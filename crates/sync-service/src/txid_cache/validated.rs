@@ -161,6 +161,11 @@ impl TxidPublicCacheManifest {
                 .map(|index| index.min(latest.txid_index));
             return true;
         }
+        // An earlier, lower `latest` may have lowered the marker below verified artifact rows.
+        let artifact_progress = self
+            .artifact_cached_txid_index
+            .map(|bound| bound.min(latest.txid_index));
+        self.validated_cached_txid_index = self.validated_cached_txid_index.max(artifact_progress);
         false
     }
 

@@ -118,13 +118,8 @@ async fn stale_marker_recovery() -> StaleMarkerRecovery {
             "transactions": [graph_response["data"]["transactions"][0].clone()]
         }
     });
-    let recovery_graph_response = serde_json::json!({
-        "data": {
-            "transactions": [graph_response["data"]["transactions"][1].clone()]
-        }
-    });
     let seed_graph_response = seed_graph_response.to_string().into_bytes();
-    let recovery_graph_response = recovery_graph_response.to_string().into_bytes();
+    let recovery_graph_response = graph_response.to_string().into_bytes();
     let (graph_endpoint, _graph_requests) = spawn_http_response(seed_graph_response).await;
     let (recovery_endpoint, recovery_requests) = spawn_http_response(recovery_graph_response).await;
     let root_dir = temp_db_root();
@@ -240,7 +235,7 @@ async fn public_cache_txid_recovery_refreshes_stale_marker_for_known_target() {
     let refresh_request = recovery_requests
         .recv_timeout(Duration::from_secs(2))
         .expect("recovery refresh request");
-    assert!(refresh_request.contains("\"offset\":1"));
+    assert!(refresh_request.contains("\"offset\":0"));
 
     let latest_request = poi_mock
         .requests
@@ -327,7 +322,7 @@ async fn routed_public_cache_txid_refresh_sends_only_over_isolated_routes() {
     let refresh_request = recovery_requests
         .recv_timeout(Duration::from_secs(2))
         .expect("indexed TXID request");
-    assert!(refresh_request.contains("\"offset\":1"));
+    assert!(refresh_request.contains("\"offset\":0"));
     for method in ["ppoi_validated_txid", "ppoi_validate_txid_merkleroot"] {
         let request = poi_mock
             .requests

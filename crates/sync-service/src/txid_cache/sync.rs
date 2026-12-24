@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::sync_session::{TxidSyncRequest, TxidSyncSession};
 use super::validated::TxidPublicLocalLatestStatus;
 use super::{
@@ -5,9 +7,14 @@ use super::{
     QuickSyncClient, TXID_CACHE_BLOB_KIND, TXID_CACHE_PAGE_SIZE, TXID_CACHE_SYNC_LOCK,
     TxidPublicCache, TxidPublicCacheError, TxidPublicCacheKey, TxidPublicCacheManifest,
     TxidPublicCachePage, TxidPublicCacheReadScope, TxidPublicCacheReset, TxidPublicCacheSyncState,
-    TxidPublicCacheWritePermit, TxidPublicLatestValidated, Url, artifact, debug, info,
+    TxidPublicCacheWritePermit, TxidPublicLatestValidated, Url, artifact, debug, fs, info,
     rebuild_index_for_manifest, update_index_for_page, warn,
 };
+
+/// Squid reads start at a multiple of this, so a request does not show where the wallet's previous
+/// read ended.
+const TXID_SQUID_READ_BOUNDARY: u64 = 100;
+
 #[derive(Debug, thiserror::Error)]
 #[error("{error}")]
 pub(crate) struct TxidPublicCacheResetFailure {
@@ -186,7 +193,7 @@ impl TxidPublicCache<'_> {
             request.artifact_start_index,
             local_status,
         )?;
-        let refresh = session.refresh_from_graphql().await?;
+        let refresh = session.refresh_and_commit_latest().await?;
         session.finish(refresh, started)
     }
 
@@ -218,16 +225,9 @@ impl TxidPublicCache<'_> {
         loop {
             let start_index = manifest.next_txid_index;
             let page_started = std::time::Instant::now();
-            let rows = client
-                .fetch_public_txid_page(start_index, TXID_CACHE_PAGE_SIZE)
-                .await?;
+            let (rows, page_full) = fetch_public_txid_rows(&client, start_index, None).await?;
             if rows.is_empty() {
                 break;
-            }
-            if rows.len() > TXID_CACHE_PAGE_SIZE.get() {
-                return Err(TxidPublicCacheError::MetadataMismatch(
-                    "Squid TXID page exceeded the requested page size".to_string(),
-                ));
             }
             let row_count = u64::try_from(rows.len()).map_err(|_| {
                 TxidPublicCacheError::MetadataMismatch("TXID page row count overflows".to_string())
@@ -245,7 +245,7 @@ impl TxidPublicCache<'_> {
                 page_elapsed_ms = page_started.elapsed().as_millis(),
                 "TXID public cache background page fetched"
             );
-            if row_count < TXID_CACHE_PAGE_SIZE.get() as u64 {
+            if !page_full {
                 break;
             }
         }
@@ -649,11 +649,26 @@ impl TxidPublicCacheManifest {
             };
             let status = candidate.local_latest_status(permit.db(), latest)?;
             if status != TxidPublicLocalLatestStatus::Satisfied {
+                self.remove_rejected_page_files(permit.db(), &candidate);
                 return Err(candidate.unsupported_latest_error(latest, status, true));
             }
             *self = candidate;
         }
         Ok((fetched_rows, refreshed_to))
+    }
+
+    /// Deletes the page files that only `rejected` refers to. Otherwise they stay until a reset.
+    fn remove_rejected_page_files(&self, db: &DbStore, rejected: &Self) {
+        let kept: HashSet<&str> = self
+            .pages
+            .iter()
+            .map(|page| page.relative_path.as_str())
+            .collect();
+        for page in &rejected.pages {
+            if !kept.contains(page.relative_path.as_str()) {
+                let _ = fs::remove_file(db.resolve_path(&page.relative_path));
+            }
+        }
     }
 
     pub(super) fn apply_artifact_chunks_staged(
@@ -683,31 +698,41 @@ async fn fetch_validated_refresh_page(
     next_index: u64,
     end_index: u64,
 ) -> Result<(Vec<IndexedRailgunTransaction>, u64), TxidPublicCacheError> {
-    let remaining = end_index.saturating_sub(next_index).saturating_add(1);
-    let limit = NonZeroUsize::new(remaining.min(TXID_CACHE_PAGE_SIZE.get() as u64) as usize)
-        .expect("validated TXID refresh limit is non-zero");
-    let rows = client.fetch_public_txid_page(next_index, limit).await?;
-    if rows.is_empty() {
-        return Err(TxidPublicCacheError::CacheNotReady {
-            next_index,
-            required_index: end_index,
-        });
-    }
-    if rows.len() > limit.get() {
-        return Err(TxidPublicCacheError::MetadataMismatch(
-            "Squid TXID page exceeded the requested validated range".to_string(),
-        ));
-    }
-    let row_count = u64::try_from(rows.len()).map_err(|_| {
-        TxidPublicCacheError::MetadataMismatch("TXID page row count overflows".to_string())
-    })?;
-    if row_count < limit.get() as u64 {
+    let (rows, page_full) = fetch_public_txid_rows(client, next_index, Some(end_index)).await?;
+    let row_count = rows.len() as u64;
+    if !page_full {
         return Err(TxidPublicCacheError::CacheNotReady {
             next_index: next_index.saturating_add(row_count),
             required_index: end_index,
         });
     }
     Ok((rows, row_count))
+}
+
+/// Fetches the public TXID rows from `start_index` on, through `end_index` if given, at most one
+/// page. Returns them with whether Squid filled the requested limit, judged before the rows
+/// between the read boundary and `start_index` are dropped.
+async fn fetch_public_txid_rows(
+    client: &QuickSyncClient,
+    start_index: u64,
+    end_index: Option<u64>,
+) -> Result<(Vec<IndexedRailgunTransaction>, bool), TxidPublicCacheError> {
+    let rows_before_start = start_index % TXID_SQUID_READ_BOUNDARY;
+    let offset = start_index - rows_before_start;
+    let limit = end_index.map_or(TXID_CACHE_PAGE_SIZE, |end_index| {
+        let remaining = end_index.saturating_sub(offset).saturating_add(1);
+        NonZeroUsize::new(remaining.min(TXID_CACHE_PAGE_SIZE.get() as u64) as usize)
+            .expect("public TXID row limit is non-zero")
+    });
+    let mut rows = client.fetch_public_txid_page(offset, limit).await?;
+    if rows.len() > limit.get() {
+        return Err(TxidPublicCacheError::MetadataMismatch(
+            "Squid TXID page exceeded the requested limit".to_string(),
+        ));
+    }
+    let page_full = rows.len() == limit.get();
+    rows.drain(..rows.len().min(rows_before_start as usize));
+    Ok((rows, page_full))
 }
 
 #[cfg(test)]

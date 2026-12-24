@@ -78,6 +78,10 @@ pub(super) async fn qualify_sender_candidate_from_public_rows(
     cache_key: &PublicTxidCacheKey,
     refreshed: &mut Option<bool>,
 ) -> Result<QualifiedSenderCandidate, SenderCandidateQualificationPending> {
+    // A cached row can be wrong after a reorg, and a full unshield shows no mismatch to react to.
+    if request.force_retry {
+        refresh_sender_candidate_public_txid_cache(request, cache_key, refreshed).await;
+    }
     let mut data_epoch = request.public_data_plane.current_epoch();
     let mut rows = request
         .public_data_plane

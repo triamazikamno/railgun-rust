@@ -289,11 +289,18 @@ async fn txid_public_cache_rollback_preserves_persisted_suffix_and_artifact_prov
     };
     let cache = TxidPublicCache::new(&db, key);
     let first = indexed_transaction(0x41, 0x02, 0x01, 0x03);
-    let second = indexed_transaction(0x42, 0x04, 0x05, 0x06);
+    let preimage = test_unshield_preimage(0x11);
+    let mut second = indexed_transaction(0x42, 0x04, 0x05, 0x06);
+    second.has_unshield = true;
+    second.commitments = vec![preimage.hash()];
     let root = txid_root_for_transactions(&[first.clone(), second.clone()]);
     let rollback_root = root_for_single_leaf(first.txid_leaf_hash());
-    let artifact_chunk =
-        public_txid_artifact_chunk(0, &[first.clone(), second.clone()], Some(root));
+    let mut artifact_chunk = public_txid_artifact_chunk_with_unshield_sidecar(
+        0,
+        &[first.clone(), second.clone()],
+        &[(1, preimage.abi_encode())],
+    );
+    artifact_chunk.descriptor.metadata.root = Some(root);
     let (artifact_source, _artifact_server) = public_txid_artifact_source(vec![artifact_chunk]);
 
     cache
@@ -372,9 +379,45 @@ async fn txid_public_cache_rollback_preserves_persisted_suffix_and_artifact_prov
             .is_some_and(|row| row.transaction.transaction_hash == second.transaction_hash)
     );
 
+    let (endpoint, requests) =
+        spawn_graphql_response(public_txid_response(&[first.clone(), second.clone()]));
+    cache
+        .sync_with_artifact_source(
+            Some(&endpoint),
+            None,
+            TxidPublicLatestValidated {
+                txid_index: 1,
+                merkleroot: Some(root),
+            },
+            Some(&unavailable_source),
+        )
+        .await
+        .expect("retained artifact rows should satisfy the recovered latest");
+    assert!(
+        requests.recv_timeout(Duration::from_millis(100)).is_err(),
+        "retained artifact rows should not be read from Squid again"
+    );
+    let manifest = cache
+        .load_manifest()
+        .expect("load manifest after catch-up")
+        .expect("manifest after catch-up present");
+    assert_eq!(manifest.validated_cached_txid_index, Some(1));
+    assert_eq!(manifest.artifact_cached_txid_index, Some(1));
+    assert_eq!(
+        row_for_txid_index(&manifest, &db, 1)
+            .expect("read artifact row after catch-up")
+            .expect("artifact row present after catch-up")
+            .transaction
+            .unshield_preimage,
+        Some(preimage.abi_encode())
+    );
+
     let canonical = indexed_transaction(0x43, 0x07, 0x08, 0x09);
-    let (endpoint, _requests) =
-        spawn_graphql_response(public_txid_response(std::slice::from_ref(&canonical)));
+    let (endpoint, _requests) = spawn_graphql_response(public_txid_response(&[
+        first,
+        second.clone(),
+        canonical.clone(),
+    ]));
     cache
         .sync_to_graph_tip(&endpoint, None)
         .await
@@ -590,7 +633,8 @@ async fn txid_public_artifact_prefix_survives_squid_tail_failure() {
     let latest_root = txid_root_for_transactions(&[first.clone(), second]);
     let first_chunk = public_txid_artifact_chunk(0, std::slice::from_ref(&first), Some(first_root));
     let (artifact_source, _artifact_server) = public_txid_artifact_source(vec![first_chunk]);
-    let (endpoint, _requests) = spawn_graphql_response(public_txid_response(&[]));
+    let (endpoint, _requests) =
+        spawn_graphql_response(public_txid_response(std::slice::from_ref(&first)));
     let cache = TxidPublicCache::new(&db, key);
 
     let error = cache
@@ -625,6 +669,76 @@ async fn txid_public_artifact_prefix_survives_squid_tail_failure() {
             .transaction
             .transaction_hash,
         first.transaction_hash
+    );
+
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn txid_public_cache_refetch_after_root_mismatch_keeps_artifact_rows() {
+    let root_dir = temp_db_root();
+    let db = DbStore::open(DbConfig {
+        root_dir: root_dir.clone(),
+    })
+    .expect("open db");
+    let key = test_cache_key();
+    let cache = TxidPublicCache::new(&db, key);
+    let artifact_row = indexed_transaction(0x11, 0x01, 0x02, 0x03);
+    let artifact_chunk = public_txid_artifact_chunk(
+        0,
+        std::slice::from_ref(&artifact_row),
+        Some(root_for_single_leaf(artifact_row.txid_leaf_hash())),
+    );
+    let cached_rows = [
+        artifact_row.clone(),
+        indexed_transaction(0x22, 0x04, 0x05, 0x06),
+    ];
+    let (endpoint, _requests) = spawn_graphql_response(public_txid_response(&cached_rows));
+    cache
+        .sync_with_artifact_chunks(
+            &endpoint,
+            None,
+            TxidPublicLatestValidated {
+                txid_index: 1,
+                merkleroot: Some(txid_root_for_transactions(&cached_rows)),
+            },
+            Some(&[artifact_chunk]),
+        )
+        .await
+        .expect("cache an artifact row and a validated Squid row");
+
+    let corrected_rows = [
+        artifact_row,
+        indexed_transaction(0x33, 0x07, 0x08, 0x09),
+        indexed_transaction(0x44, 0x0a, 0x0b, 0x0c),
+    ];
+    let mut squid_rows = corrected_rows.clone();
+    squid_rows[0] = indexed_transaction(0x55, 0x0d, 0x0e, 0x0f);
+    let response = public_txid_response(&squid_rows);
+    let (endpoint, requests) = spawn_graphql_responses(vec![response.clone(), response]);
+    cache
+        .sync(
+            &endpoint,
+            None,
+            TxidPublicLatestValidated {
+                txid_index: 2,
+                merkleroot: Some(txid_root_for_transactions(&corrected_rows)),
+            },
+        )
+        .await
+        .expect("refetch replaces the changed Squid row");
+
+    assert_eq!(requests.try_iter().count(), 2);
+    let manifest = cache
+        .load_manifest()
+        .expect("load manifest")
+        .expect("manifest present");
+    assert_eq!(manifest.validated_cached_txid_index, Some(2));
+    assert_eq!(manifest.artifact_cached_txid_index, Some(0));
+    assert_eq!(
+        cached_transaction_hashes(&manifest, &db, 0..=2),
+        corrected_rows.map(|row| row.transaction_hash)
     );
 
     drop(db);

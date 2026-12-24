@@ -682,7 +682,12 @@ async fn partial_outer_txid_coverage_refreshes_before_candidate_attention() {
     .to_string()
     .into_bytes();
     let refresh_graph_response = serde_json::json!({
-        "data": { "transactions": [txid_row("0x01", &second_input, &candidate.outputs[1])] }
+        "data": {
+            "transactions": [
+                txid_row("0x00", &first_input, &candidate.outputs[0]),
+                txid_row("0x01", &second_input, &candidate.outputs[1]),
+            ]
+        }
     })
     .to_string()
     .into_bytes();

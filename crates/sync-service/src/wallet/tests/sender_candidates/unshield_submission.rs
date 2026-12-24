@@ -877,7 +877,11 @@ async fn three_early_unshields_fixture(
 }
 
 /// A PPOI list cache ready for proofs, in which only the `valid` commitments are Valid.
-fn ready_poi_cache(chain_id: u64, list_key: FixedBytes<32>, valid: &[FixedBytes<32>]) -> PoiCache {
+pub(super) fn ready_poi_cache(
+    chain_id: u64,
+    list_key: FixedBytes<32>,
+    valid: &[FixedBytes<32>],
+) -> PoiCache {
     let mut cache = PoiCache::new(PoiCacheIdentity::new(
         EVM_CHAIN_TYPE,
         chain_id,

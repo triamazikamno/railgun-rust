@@ -32,4 +32,5 @@ async fn seed_txid_artifact(
 
 mod candidate_retirement;
 mod public_cache_txid;
+mod reorged_rows;
 mod unshield_submission;

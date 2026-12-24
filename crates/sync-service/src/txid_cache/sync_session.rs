@@ -9,6 +9,10 @@ use super::{
     info, rebuild_index_for_manifest, warn,
 };
 
+/// How far a refresh goes back after a root mismatch. Only rows that were not final when cached can
+/// change, so changed rows are always among the last ones.
+const TXID_ROOT_MISMATCH_REFETCH_ROWS: u64 = 1_000;
+
 /// One sync of the cache towards `latest`: verified artifact chunks first, when
 /// there are any, then a GraphQL refresh of the validated range.
 pub(super) struct TxidSyncRequest<'a> {
@@ -159,9 +163,54 @@ impl<'a> TxidSyncSession<'a> {
         Ok(())
     }
 
-    /// Refreshes the validated range past the cached marker through GraphQL.
-    pub(super) async fn refresh_from_graphql(
+    /// Refreshes the validated range past the cached marker and commits `latest`. After a root
+    /// mismatch, refetches once from an earlier start that is still past the artifact rows.
+    pub(super) async fn refresh_and_commit_latest(
         &mut self,
+    ) -> Result<ValidatedRefresh, TxidPublicCacheError> {
+        // Kept for the retry, because the first attempt can move the marker in memory.
+        let first_start = self
+            .manifest
+            .validated_cached_txid_index
+            .map_or(0, |index| index.saturating_add(1));
+        let result = self.refresh_and_commit_from(first_start).await;
+        if !matches!(result, Err(TxidPublicCacheError::RootMismatch)) || self.endpoint.is_none() {
+            return result;
+        }
+        let after_artifact_rows = self
+            .manifest
+            .artifact_cached_txid_index
+            .map_or(0, |index| index.saturating_add(1));
+        let retry_start = first_start
+            .saturating_sub(TXID_ROOT_MISMATCH_REFETCH_ROWS)
+            .max(after_artifact_rows);
+        if retry_start >= first_start {
+            return result;
+        }
+        warn!(
+            chain_id = self.key.chain_id,
+            txid_version = self.key.txid_version,
+            latest_validated_txid_index = self.latest.txid_index,
+            first_start,
+            retry_start,
+            "TXID public cache rows do not match the latest validated root; refetching earlier rows"
+        );
+        self.refresh_and_commit_from(retry_start).await
+    }
+
+    async fn refresh_and_commit_from(
+        &mut self,
+        start: u64,
+    ) -> Result<ValidatedRefresh, TxidPublicCacheError> {
+        let refresh = self.refresh_from_graphql(start).await?;
+        self.commit_latest(refresh)?;
+        Ok(refresh)
+    }
+
+    /// Refreshes the validated range from `start` through GraphQL.
+    async fn refresh_from_graphql(
+        &mut self,
+        start: u64,
     ) -> Result<ValidatedRefresh, TxidPublicCacheError> {
         let client = self
             .endpoint
@@ -172,13 +221,6 @@ impl<'a> TxidSyncSession<'a> {
                 None => QuickSyncClient::new(endpoint.clone()),
             });
         let latest = self.latest;
-        let local_status = self
-            .manifest
-            .local_latest_status(self.permit.db(), latest)?;
-        let start = self
-            .manifest
-            .validated_cached_txid_index
-            .map_or(0, |index| index.saturating_add(1));
         let refresh = ValidatedRefresh {
             start,
             needed: start <= latest.txid_index,
@@ -188,6 +230,9 @@ impl<'a> TxidSyncSession<'a> {
         }
         let Some(client) = client.as_ref() else {
             self.require_artifact_provenance()?;
+            let local_status = self
+                .manifest
+                .local_latest_status(self.permit.db(), latest)?;
             return Err(self.manifest.unsupported_latest_error(
                 latest,
                 local_status,
@@ -211,12 +256,8 @@ impl<'a> TxidSyncSession<'a> {
         Ok(refresh)
     }
 
-    /// Commits `latest`, then rebuilds the index and writes the manifest.
-    pub(super) fn finish(
-        mut self,
-        refresh: ValidatedRefresh,
-        started: std::time::Instant,
-    ) -> Result<(), TxidPublicCacheError> {
+    /// Commits `latest` to the manifest in memory if the cached rows support it.
+    fn commit_latest(&mut self, refresh: ValidatedRefresh) -> Result<(), TxidPublicCacheError> {
         let latest = self.latest;
         debug!(
             chain_id = self.key.chain_id,
@@ -239,13 +280,21 @@ impl<'a> TxidSyncSession<'a> {
                 self.force_validated_refresh,
             ));
         }
+        Ok(())
+    }
 
+    /// Rebuilds the index and writes the manifest.
+    pub(super) fn finish(
+        self,
+        refresh: ValidatedRefresh,
+        started: std::time::Instant,
+    ) -> Result<(), TxidPublicCacheError> {
         rebuild_index_for_manifest(&self.manifest, self.permit)?;
         self.manifest.write_to(self.permit)?;
         info!(
             chain_id = self.key.chain_id,
             txid_version = self.key.txid_version,
-            latest_validated_txid_index = latest.txid_index,
+            latest_validated_txid_index = self.latest.txid_index,
             validated_cached_txid_index = ?self.manifest.validated_cached_txid_index,
             next_txid_index = self.manifest.next_txid_index,
             fetched_rows = self.fetched_rows,

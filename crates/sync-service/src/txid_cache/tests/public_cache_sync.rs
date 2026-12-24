@@ -566,6 +566,7 @@ async fn txid_public_cache_completes_multi_page_graph_tip_append() {
             )
         })
         .collect::<Vec<_>>();
+    seed_validated_pages(&db, key, vec![vec![rows[0].clone()]]).await;
     let (endpoint, _requests) = spawn_graphql_responses(vec![
         public_txid_response(&rows[..page_size]),
         public_txid_response(&rows[page_size..]),
@@ -575,15 +576,77 @@ async fn txid_public_cache_completes_multi_page_graph_tip_append() {
         .sync_to_graph_tip(&endpoint, None)
         .await
         .expect("multi-page graph-tip append should complete");
-    assert_eq!(fetched, (page_size + 1) as u64);
+    assert_eq!(fetched, page_size as u64);
     let manifest = TxidPublicCache::new(&db, key)
         .load_manifest()
         .expect("load multi-page manifest")
         .expect("multi-page manifest present");
     assert_eq!(manifest.next_txid_index, (page_size + 1) as u64);
-    assert_eq!(manifest.pages.len(), 2);
+    assert_eq!(manifest.pages.len(), 3);
     assert_eq!(manifest.pages[0].start_index, 0);
-    assert_eq!(manifest.pages[1].start_index, page_size as u64);
+    assert_eq!(manifest.pages[1].start_index, 1);
+    assert_eq!(manifest.pages[2].start_index, page_size as u64);
+
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn txid_public_cache_squid_reads_start_at_shared_boundary() {
+    let root_dir = temp_db_root();
+    let db = DbStore::open(DbConfig {
+        root_dir: root_dir.clone(),
+    })
+    .expect("open db");
+    let key = test_cache_key();
+    let cache = TxidPublicCache::new(&db, key);
+    let rows = (0_u8..=151)
+        .map(|index| indexed_transaction(index, index + 1, index + 2, index + 3))
+        .collect::<Vec<_>>();
+    seed_validated_pages(&db, key, vec![rows[..150].to_vec()]).await;
+    let mut squid_rows = rows[100..].to_vec();
+    squid_rows[49] = indexed_transaction(0xee, 0x01, 0x02, 0x03);
+    let response = public_txid_response(&squid_rows);
+    let (endpoint, requests) = spawn_graphql_responses(vec![response.clone(), response]);
+
+    cache
+        .sync(
+            &endpoint,
+            None,
+            TxidPublicLatestValidated {
+                txid_index: 151,
+                merkleroot: Some(txid_root_for_transactions(&rows)),
+            },
+        )
+        .await
+        .expect("refresh from inside a boundary");
+    let fetched = cache
+        .sync_to_graph_tip(&endpoint, None)
+        .await
+        .expect("graph-tip sync from inside a boundary");
+
+    for variables in [
+        r#"{"offset":100,"limit":52}"#,
+        r#"{"offset":100,"limit":10000}"#,
+    ] {
+        let request = requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Squid request received");
+        assert!(request.contains(variables), "{request}");
+    }
+    assert_eq!(fetched, 0);
+    let manifest = cache
+        .load_manifest()
+        .expect("load manifest")
+        .expect("manifest present");
+    assert_eq!(manifest.validated_cached_txid_index, Some(151));
+    assert_eq!(
+        cached_transaction_hashes(&manifest, &db, 149..=151),
+        rows[149..]
+            .iter()
+            .map(|row| row.transaction_hash)
+            .collect::<Vec<_>>()
+    );
 
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");

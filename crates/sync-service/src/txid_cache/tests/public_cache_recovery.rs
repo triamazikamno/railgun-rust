@@ -122,6 +122,126 @@ async fn txid_public_cache_recovery_refreshes_rewritten_rows_below_high_water_ma
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }
 
+/// The stored manifest and the names of the staged page files.
+fn stored_manifest_and_staged_pages(
+    db: &DbStore,
+    key: TxidPublicCacheKey<'_>,
+) -> (Vec<u8>, BTreeSet<String>) {
+    let kind = crate::txid_cache::TXID_CACHE_BLOB_KIND;
+    let manifest = fs::read(db.blob_path(kind, &crate::txid_cache::manifest_file_name(key)))
+        .expect("read stored manifest");
+    let staged_pages = fs::read_dir(db.blob_dir().join(kind))
+        .expect("list cache directory")
+        .map(|entry| {
+            entry
+                .expect("read cache directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.contains("-staged-"))
+        .collect();
+    (manifest, staged_pages)
+}
+
+/// Caches `rows` from Squid as validated, then one more row past the marker if `tip_row_cached`.
+async fn cache_validated_rows(
+    cache: &TxidPublicCache<'_>,
+    mut rows: Vec<IndexedRailgunTransaction>,
+    tip_row_cached: bool,
+) {
+    let latest = TxidPublicLatestValidated {
+        txid_index: rows.len() as u64 - 1,
+        merkleroot: Some(txid_root_for_transactions(&rows)),
+    };
+    let (endpoint, _requests) = spawn_graphql_response(public_txid_response(&rows));
+    cache
+        .sync(&endpoint, None, latest)
+        .await
+        .expect("cache validated rows");
+    if tip_row_cached {
+        rows.push(indexed_transaction(0x55, 0x0d, 0x0e, 0x0f));
+        let (endpoint, _requests) = spawn_graphql_response(public_txid_response(&rows));
+        cache
+            .sync_to_graph_tip(&endpoint, None)
+            .await
+            .expect("cache row past the marker");
+    }
+}
+
+/// Refreshes a Squid-only cache whose validated row at index 1 changed, first while Squid still
+/// returns the old row, then with the corrected rows.
+async fn check_refresh_replaces_changed_validated_row(tip_row_cached: bool) {
+    let root_dir = temp_db_root();
+    let db = DbStore::open(DbConfig {
+        root_dir: root_dir.clone(),
+    })
+    .expect("open db");
+    let key = test_cache_key();
+    let cache = TxidPublicCache::new(&db, key);
+    let first = indexed_transaction(0x11, 0x01, 0x02, 0x03);
+    let changed = indexed_transaction(0x22, 0x04, 0x05, 0x06);
+    let last = indexed_transaction(0x44, 0x0a, 0x0b, 0x0c);
+    let corrected_rows = [
+        first.clone(),
+        indexed_transaction(0x33, 0x07, 0x08, 0x09),
+        last.clone(),
+    ];
+    cache_validated_rows(&cache, vec![first.clone(), changed.clone()], tip_row_cached).await;
+    let before = stored_manifest_and_staged_pages(&db, key);
+    let latest = TxidPublicLatestValidated {
+        txid_index: 2,
+        merkleroot: Some(txid_root_for_transactions(&corrected_rows)),
+    };
+
+    let response = public_txid_response(&[first, changed.clone(), last]);
+    let (endpoint, requests) = spawn_graphql_responses(vec![response.clone(), response]);
+    let error = cache
+        .sync(&endpoint, None, latest)
+        .await
+        .expect_err("refetched rows still do not match the root");
+    assert!(matches!(
+        error,
+        crate::txid_cache::TxidPublicCacheError::RootMismatch
+    ));
+    assert_eq!(requests.try_iter().count(), 2);
+    assert_eq!(stored_manifest_and_staged_pages(&db, key), before);
+
+    let response = public_txid_response(&corrected_rows);
+    let (endpoint, _requests) = spawn_graphql_responses(vec![response.clone(), response]);
+    cache
+        .sync(&endpoint, None, latest)
+        .await
+        .expect("refetch replaces the changed row");
+    let manifest = cache
+        .load_manifest()
+        .expect("load manifest")
+        .expect("manifest present");
+    assert_eq!(manifest.validated_cached_txid_index, Some(2));
+    assert_eq!(
+        cached_transaction_hashes(&manifest, &db, 0..=2),
+        corrected_rows.map(|row| row.transaction_hash)
+    );
+    assert!(
+        index_entries_for_hash(&db, key, changed.transaction_hash)
+            .expect("read index of the replaced row")
+            .is_empty()
+    );
+
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn txid_public_cache_refetches_changed_validated_row() {
+    check_refresh_replaces_changed_validated_row(false).await;
+}
+
+#[tokio::test]
+async fn txid_public_cache_refetches_changed_validated_row_below_cached_tip() {
+    check_refresh_replaces_changed_validated_row(true).await;
+}
+
 #[tokio::test]
 async fn txid_public_cache_retries_incomplete_validated_refresh_for_same_latest() {
     let root_dir = temp_db_root();
@@ -340,7 +460,7 @@ async fn txid_public_cache_local_sufficiency_waits_for_background_sync_lock() {
 
     let second = indexed_transaction(0x52, 0x04, 0x05, 0x06);
     let (endpoint, requests, release_response) =
-        spawn_delayed_graphql_response(public_txid_response(std::slice::from_ref(&second)));
+        spawn_delayed_graphql_response(public_txid_response(&[first, second.clone()]));
     let sync_turn = crate::txid_cache::TXID_CACHE_SYNC_LOCK.lock().await;
     let sync_db = Arc::clone(&db);
     let sync_endpoint = endpoint.clone();
