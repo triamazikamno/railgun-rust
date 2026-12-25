@@ -182,6 +182,7 @@ impl WalletActorLoop<'_> {
                 &self.poi_submitter,
                 &self.active_poi_list_keys,
                 tentative_candidates,
+                self.worker_started_at,
             );
         }
     }

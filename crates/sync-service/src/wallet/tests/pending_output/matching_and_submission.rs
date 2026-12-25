@@ -1,4 +1,29 @@
 use super::*;
+use crate::chain::{
+    PendingOutputPoiHandoff, PendingOutputPoiHandoffFailure, PendingOutputPoiSubmitIntent,
+};
+
+/// Accepts every handoff and records its intent.
+#[derive(Default)]
+struct IntentRecorder(std::sync::Mutex<Vec<PendingOutputPoiSubmitIntent>>);
+
+#[async_trait]
+impl PendingOutputPoiHandoff for IntentRecorder {
+    #[allow(clippy::too_many_arguments)]
+    async fn hand_off_single_commitment_proofs(
+        &self,
+        intent: PendingOutputPoiSubmitIntent,
+        _txid_version: &str,
+        _chain_type: u8,
+        _chain_id: u64,
+        _context: SingleCommitmentProofContext,
+        _utxo_tree_out: u64,
+        _utxo_position_out: u64,
+    ) -> Result<(), PendingOutputPoiHandoffFailure> {
+        self.0.lock().expect("intents lock").push(intent);
+        Ok(())
+    }
+}
 
 #[tokio::test]
 async fn pending_output_poi_matches_undecryptable_observation_and_marks_submitted() {
@@ -122,6 +147,7 @@ async fn pending_tip_tentative_submission_is_non_durable_and_safe_head_remains_e
         &cfg,
         &[list_key],
         &candidates,
+        0,
         &private_poi,
     )
     .await;
@@ -159,6 +185,7 @@ async fn pending_tip_tentative_submission_is_non_durable_and_safe_head_remains_e
         &cfg,
         &[list_key],
         &candidates,
+        0,
         &private_poi,
     )
     .await;
@@ -179,6 +206,7 @@ async fn pending_tip_tentative_submission_is_non_durable_and_safe_head_remains_e
         &cfg,
         &[list_key],
         &candidates,
+        0,
         &private_poi,
     )
     .await;
@@ -209,8 +237,13 @@ async fn pending_tip_tentative_submission_is_non_durable_and_safe_head_remains_e
             .is_none()
     );
 
+    let mined_at = now_epoch_secs();
     let changed_observation = CommitmentObservation {
         position: 35,
+        source: UtxoSource {
+            block_timestamp: mined_at,
+            ..observation.source.clone()
+        },
         ..observation.clone()
     };
     let changed_candidates = prepare_pending_output_poi_tentative_candidates(
@@ -222,6 +255,29 @@ async fn pending_tip_tentative_submission_is_non_durable_and_safe_head_remains_e
     .expect("prepare changed candidate");
     assert_eq!(changed_candidates.len(), 1);
     assert_ne!(candidate_key, changed_candidates[0].attempt_key());
+
+    // An output is handed off as live only if it was mined after the worker started.
+    let handoff = Arc::new(IntentRecorder::default());
+    let recording = WalletPrivatePoiClients::for_handoff(
+        authority.remote_authority(),
+        Arc::clone(&handoff) as Arc<dyn PendingOutputPoiHandoff>,
+    );
+    for worker_started_at in [mined_at - 1, mined_at + 1] {
+        submit_pending_output_poi_tentative_candidates(
+            &authority,
+            store.as_ref(),
+            &cfg,
+            &[list_key],
+            &changed_candidates,
+            worker_started_at,
+            &recording,
+        )
+        .await;
+    }
+    assert_eq!(
+        *handoff.0.lock().expect("intents lock"),
+        [true, false].map(|live| PendingOutputPoiSubmitIntent::Tentative { live })
+    );
 
     let updates = pending_output_poi_observation_state_updates(
         store.as_ref(),

@@ -1,12 +1,14 @@
 use crate::chain::PendingOutputPoiSubmitIntent;
+use crate::poi_submission::is_live_block;
 
 use super::{
     BlindedCommitmentData, CommitmentObservation, EVM_CHAIN_TYPE, FixedBytes,
     PendingOutputPoiContextRecord, PendingOutputPoiObservation, PendingOutputPoiRole, PoiStatus,
     PoiStatusReader, PublicPoiCorpusHandle, SingleCommitmentProofContext, WalletCacheError,
     WalletCacheStore, WalletConfig, WalletPrivateMutationAuthority, WalletPrivatePoiClients,
-    WalletPrivateRemoteError, WalletPrivateRemoteStale, pending_output_poi_context_fingerprint,
-    pending_output_poi_submit_identity, saved_pending_context_is_compatible,
+    WalletPrivateRemoteError, WalletPrivateRemoteStale, now_epoch_secs,
+    pending_output_poi_context_fingerprint, pending_output_poi_submit_identity,
+    saved_pending_context_is_compatible,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -226,12 +228,14 @@ pub(in crate::wallet) fn prepare_pending_output_poi_tentative_candidates(
     Ok(candidates)
 }
 
+/// `worker_started_at` is in epoch seconds; outputs mined since then are handed off as live.
 pub(in crate::wallet) async fn submit_pending_output_poi_tentative_candidates(
     authority: &WalletPrivateMutationAuthority<'_>,
     cache_store: &dyn WalletCacheStore,
     cfg: &WalletConfig,
     active_list_keys: &[FixedBytes<32>],
     candidates: &[PendingOutputPoiTentativeCandidate],
+    worker_started_at: u64,
     private_poi: &WalletPrivatePoiClients,
 ) -> PendingOutputPoiTentativeSubmissionResult {
     let mut result = PendingOutputPoiTentativeSubmissionResult::default();
@@ -276,6 +280,11 @@ pub(in crate::wallet) async fn submit_pending_output_poi_tentative_candidates(
             pre_transaction_pois_per_txid_leaf_per_list: record
                 .retain_poi_lists(&candidate.list_keys),
         };
+        let live = is_live_block(
+            candidate.observation.source.block_timestamp,
+            worker_started_at,
+            now_epoch_secs(),
+        );
         let attempt = private_poi
             .submit_single_commitment_proofs(
                 || async {
@@ -296,7 +305,7 @@ pub(in crate::wallet) async fn submit_pending_output_poi_tentative_candidates(
                         )
                     }))
                 },
-                PendingOutputPoiSubmitIntent::Tentative,
+                PendingOutputPoiSubmitIntent::Tentative { live },
                 &record.txid_version,
                 EVM_CHAIN_TYPE,
                 cfg.chain.chain_id,

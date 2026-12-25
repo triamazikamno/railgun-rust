@@ -393,6 +393,7 @@ struct WalletActorEvents {
 /// cancellation, then publishes terminal shutdown.
 async fn run_wallet_actor(mut start: WalletActorStart) {
     let worker_started = Instant::now();
+    let worker_started_at = now_epoch_secs();
     let last_scanned = start.last_scanned;
     log_loaded_wallet_cache(&start.utxos, &start.cfg, last_scanned).await;
 
@@ -445,6 +446,7 @@ async fn run_wallet_actor(mut start: WalletActorStart) {
         indexed_artifact_source: start.services.indexed_artifact_source,
         forest: start.services.forest,
         worker_started,
+        worker_started_at,
         last_poi_corpus_revision: start.poi_corpus.last_revision,
         blocked_shield_refresh_pending: start.poi_corpus.blocked_shield_refresh_pending,
         poi_status_client,

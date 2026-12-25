@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::PoisonError;
 
 use crate::SenderTransactionCandidateError;
+use crate::poi_submission::{PoiSubmissionPacing, is_live_block};
 use crate::wallet::output_poi_recovery::{
     OutputPoiProofSourceResolution, RecoveryFailure, WalletNullifierIndex,
     poi_shield_blocked_on_any_list,
@@ -20,7 +21,7 @@ use crate::wallet::{
     PreTransactionPoiMap, SenderCandidateUnshieldUpdateDelta,
     SenderCandidateUnshieldValidatedDelta, SenderTransactionCandidate,
     SenderTransactionCandidateUnshield, TransactProofRoute, U256, WalletPrivateRemoteError,
-    apply_poi_private_delta, blinded_commitment_type, debug, warn,
+    apply_poi_private_delta, blinded_commitment_type, debug, now_epoch_secs, warn,
 };
 
 use super::materialization::SenderCandidateProver;
@@ -85,6 +86,14 @@ impl SenderUnshieldAttempts {
             .get(&txid)
             .filter(|attempt| now < attempt.next_attempt_at)
             .map(|attempt| attempt.outcome)
+    }
+
+    /// Whether an attempt is recorded, even one whose wait has ended.
+    fn contains(&self, txid: FixedBytes<32>) -> bool {
+        self.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&txid)
     }
 
     fn record(
@@ -387,6 +396,7 @@ pub(in crate::wallet) async fn process_sender_candidate_unshields(
         report,
         attempts,
         currency: SenderCandidateCurrency::Stored,
+        early_worker_started_at: None,
         qualified,
         wallet_nullifiers,
         public_data_fence,
@@ -425,6 +435,7 @@ pub(super) async fn submit_early_sender_candidate_unshields(
     report: &mut SenderCandidateRecoveryReport,
     attempts: &SenderUnshieldAttempts,
     live: &mut BTreeSet<FixedBytes<32>>,
+    worker_started_at: u64,
     inputs: SenderUnshieldInputs<'_>,
 ) {
     let SenderUnshieldInputs {
@@ -446,6 +457,7 @@ pub(super) async fn submit_early_sender_candidate_unshields(
         report,
         attempts,
         currency: SenderCandidateCurrency::Early,
+        early_worker_started_at: Some(worker_started_at),
         qualified,
         wallet_nullifiers,
         public_data_fence,
@@ -490,6 +502,9 @@ struct SenderUnshieldRun<'r> {
     report: &'r mut SenderCandidateRecoveryReport,
     attempts: &'r SenderUnshieldAttempts,
     currency: SenderCandidateCurrency,
+    /// Start of the wallet worker in epoch seconds; `None` for finalized work, which is always
+    /// spaced.
+    early_worker_started_at: Option<u64>,
     qualified: &'r [QualifiedSenderTransaction],
     wallet_nullifiers: &'r WalletNullifierIndex<'r>,
     public_data_fence: &'r SenderCandidatePublicDataFence,
@@ -654,6 +669,14 @@ impl<'r> SenderUnshieldRun<'r> {
         let Some(source) = self.proof_source(cached_proofs, txid) else {
             return;
         };
+        let pacing = if self.is_live(candidate, txid) {
+            if let Some(delay) = self.request.private_poi.live_delay() {
+                tokio::time::sleep(delay).await;
+            }
+            PoiSubmissionPacing::Unspaced
+        } else {
+            PoiSubmissionPacing::Spaced
+        };
         // Reserve before proving, so that a deferral wastes no proof.
         let route = match self
             .request
@@ -662,6 +685,7 @@ impl<'r> SenderUnshieldRun<'r> {
                 self.request.cfg.chain.chain_id,
                 U256::from_be_bytes(txid.0),
                 None,
+                pacing,
             )
             .await
         {
@@ -695,6 +719,18 @@ impl<'r> SenderUnshieldRun<'r> {
                 record_sender_unshield_failure(self.report, self.attempts, txid, &failure);
             }
         }
+    }
+
+    /// Whether this is an early first attempt for a transaction mined moments ago. A retry is
+    /// not: an outage makes several of them ready together.
+    fn is_live(&self, candidate: &SenderTransactionCandidate, txid: FixedBytes<32>) -> bool {
+        self.early_worker_started_at.is_some_and(|started_at| {
+            is_live_block(
+                candidate.source.block_timestamp,
+                started_at,
+                now_epoch_secs(),
+            )
+        }) && !self.attempts.contains(txid)
     }
 
     /// Counts `txid` by its last outcome and returns `true` when an earlier attempt still paces

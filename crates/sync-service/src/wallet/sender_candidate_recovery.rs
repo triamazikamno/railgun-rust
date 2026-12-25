@@ -237,11 +237,13 @@ pub(super) async fn materialize_sender_transaction_candidates(
 /// Proves and submits eligible unshields of candidates that are not final yet. Writes no
 /// wallet-private record; finalized recovery owns all durable work.
 ///
-/// `cached_proofs` are ready-made proofs keyed by TXID, empty in production.
+/// `worker_started_at` is in epoch seconds; first attempts for transactions mined since then are
+/// not spaced. `cached_proofs` are ready-made proofs keyed by TXID, empty in production.
 pub(super) async fn submit_early_sender_unshields(
     request: &OutputPoiRecoveryRequest<'_>,
     candidates: Vec<SenderTransactionCandidate>,
     attempts: &SenderUnshieldAttempts,
+    worker_started_at: u64,
     cached_proofs: &BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
 ) {
     let candidate_count = candidates.len();
@@ -256,12 +258,14 @@ pub(super) async fn submit_early_sender_unshields(
         wallet_nullifier_index: &wallet_nullifier_index,
     };
     for candidate in request.private_poi.submission_order(candidates, |_| 1) {
-        scan.submit_early_unshields(candidate, cached_proofs).await;
+        scan.submit_early_unshields(candidate, worker_started_at, cached_proofs)
+            .await;
     }
     attempts.retain(&scan.live_unshields);
     debug!(
         chain_id = request.cfg.chain.chain_id,
         candidates = candidate_count,
+        awaiting_public_txid_data = scan.report.awaiting_public_txid_data,
         awaiting_validation = scan.report.unshield_awaiting_validation,
         retrying = scan.report.retrying,
         "early sender unshield submission complete"
@@ -373,6 +377,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
     async fn submit_early_unshields(
         &mut self,
         candidate: SenderTransactionCandidate,
+        worker_started_at: u64,
         cached_proofs: &BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
     ) {
         let Some((proof_source_resolution, qualified)) =
@@ -388,6 +393,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
             &mut self.report,
             self.unshield_attempts,
             &mut self.live_unshields,
+            worker_started_at,
             work.into_unshield_inputs(candidate, cached_proofs.clone()),
         )
         .await;

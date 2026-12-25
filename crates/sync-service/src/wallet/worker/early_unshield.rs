@@ -179,6 +179,7 @@ impl WalletActorLoop<'_> {
             forest: Arc::clone(&self.forest),
             active_poi_list_keys: self.active_poi_list_keys.clone(),
             attempts: self.early_unshields.attempts.clone(),
+            worker_started_at: self.worker_started_at,
             input,
         }
         .spawn(&self.poi_jobs);
@@ -202,6 +203,7 @@ struct EarlyUnshieldJob {
     forest: Arc<RwLock<MerkleForest>>,
     active_poi_list_keys: Vec<FixedBytes<32>>,
     attempts: SenderUnshieldAttempts,
+    worker_started_at: u64,
     input: EarlyUnshieldInput,
 }
 
@@ -266,6 +268,7 @@ impl EarlyUnshieldJob {
             &request,
             self.input.candidates,
             &self.attempts,
+            self.worker_started_at,
             &BTreeMap::new(),
         )
         .await;

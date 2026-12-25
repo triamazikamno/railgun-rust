@@ -385,14 +385,17 @@ async fn routed_unshield_waits_for_admission_then_sends_over_its_own_route() {
             min_admission_gap: Duration::ZERO,
             max_admission_gap: Duration::ZERO,
             max_open_routes: 1,
+            ..PoiSubmissionSchedulerConfig::default()
         },
         rand::SeedableRng::seed_from_u64(0),
     );
     let routes = RecordingRoutes::new();
     fixture.routing = Some(routes.routing(Arc::clone(&scheduler)));
-    let PoiSubmissionAdmission::Admitted(other) =
-        scheduler.try_reserve(fixture.cfg.chain.chain_id, U256::MAX)
-    else {
+    let PoiSubmissionAdmission::Admitted(other) = scheduler.try_reserve(
+        fixture.cfg.chain.chain_id,
+        U256::MAX,
+        PoiSubmissionPacing::Spaced,
+    ) else {
         panic!("an idle scheduler admits");
     };
     let proofs: PreTransactionPoiMap = BTreeMap::from([(
@@ -779,6 +782,79 @@ async fn routed_early_unshields_are_sent_in_random_order() {
     }
 }
 
+#[tokio::test]
+async fn only_a_live_first_early_unshield_skips_the_spacing() {
+    let mut fixture = partial_unshield_fixture(
+        "live-early-unshield",
+        UnshieldFixtureShape::UnshieldOnly {
+            input_blocked: false,
+        },
+    )
+    .await;
+    let mined_at = now_epoch_secs();
+    fixture.candidate.source.block_timestamp = mined_at;
+    fixture.wallet_utxos[0].spent = Some(fixture.candidate.source.clone());
+    publish_pending_spend(&fixture, Some(&fixture.candidate.source)).await;
+    let proof = supplied_proof(&fixture);
+
+    // Mined before the worker started.
+    let routes = route_behind_running_timer(&mut fixture);
+    fixture.worker_started_at = mined_at + 1;
+    let attempts = SenderUnshieldAttempts::early();
+    submit_early(&fixture, &attempts, &proof).await;
+    assert_eq!(routes.opens(), 0, "a deferral opens no route");
+    assert!(attempts.is_waiting_at(fixture.railgun_txid, Instant::now()));
+
+    // Mined after it.
+    let routes = route_behind_running_timer(&mut fixture);
+    fixture.worker_started_at = mined_at - 1;
+    submit_early(&fixture, &SenderUnshieldAttempts::early(), &proof).await;
+    let routed = routes.routes();
+    assert_eq!(routed.len(), 1, "a live unshield does not wait");
+    assert_eq!(routed[0].transact_sends(), vec![(0, fixture.list_key)]);
+
+    // The retry of a failed live submission.
+    let routes = route_behind_running_timer(&mut fixture);
+    routes.fail_sends(true);
+    let attempts = SenderUnshieldAttempts::early();
+    submit_early(&fixture, &attempts, &proof).await;
+    assert_eq!(routes.opens(), 1);
+    attempts.expire_all();
+    submit_early(&fixture, &attempts, &proof).await;
+    assert_eq!(routes.opens(), 1, "the retry waits for the spacing");
+    assert!(
+        fixture.submitter.calls().is_empty(),
+        "routed proofs never use the shared client"
+    );
+
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+/// Routes the fixture's submissions with no live delay, while another transaction's admission
+/// has just started the spacing.
+fn route_behind_running_timer(fixture: &mut PartialUnshieldFixture) -> Arc<RecordingRoutes> {
+    let scheduler = PoiSubmissionScheduler::new(
+        PoiSubmissionSchedulerConfig {
+            max_live_delay: Duration::ZERO,
+            ..PoiSubmissionSchedulerConfig::default()
+        },
+        rand::SeedableRng::seed_from_u64(0),
+    );
+    assert!(matches!(
+        scheduler.try_reserve(
+            fixture.cfg.chain.chain_id,
+            U256::MAX,
+            PoiSubmissionPacing::Spaced
+        ),
+        PoiSubmissionAdmission::Admitted(_)
+    ));
+    let routes = RecordingRoutes::new();
+    fixture.routing = Some(routes.routing(scheduler));
+    routes
+}
+
 /// Three spent unshields with their candidates and proofs: inner transactions of one transaction,
 /// or one in each of three. Each proof has its own TXID merkleroot index.
 async fn three_early_unshields_fixture(
@@ -872,6 +948,7 @@ async fn three_early_unshields_fixture(
         public_data_plane,
         submitter: Arc::new(RecordingPendingOutputPoiSubmitter::default()),
         routing: None,
+        worker_started_at: 0,
     };
     (fixture, candidates, proofs)
 }
@@ -1163,6 +1240,7 @@ async fn partial_unshield_fixture(
         public_data_plane,
         submitter: Arc::new(RecordingPendingOutputPoiSubmitter::default()),
         routing: None,
+        worker_started_at: 0,
     }
 }
 
@@ -1335,6 +1413,7 @@ async fn submit_early_candidates(
         &request,
         candidates,
         attempts,
+        fixture.worker_started_at,
         cached_proofs,
     ))
     .await;

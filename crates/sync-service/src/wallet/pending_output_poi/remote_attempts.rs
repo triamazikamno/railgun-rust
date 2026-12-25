@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::poi_submission::PoiSubmissionPacing;
 
 impl StandardAttempt<'_> {
     /// Records the remote attempt's outcome while the plan is still current,
@@ -159,7 +160,12 @@ pub(super) async fn transact_proof_route<'a>(
         *route = None;
         *route = Some(
             private_poi
-                .reserve_transact_route(chain_id, record.railgun_txid, forced)
+                .reserve_transact_route(
+                    chain_id,
+                    record.railgun_txid,
+                    forced,
+                    PoiSubmissionPacing::Spaced,
+                )
                 .await
                 .ok()?,
         );

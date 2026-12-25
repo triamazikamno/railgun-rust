@@ -6,6 +6,11 @@
 //! alone. One scheduler per `SyncManager` admits new transactions one at a
 //! time, a random gap apart, and bounds how many routes are open. Callers it
 //! cannot admit yet are deferred, never blocked.
+//!
+//! Live submissions, the first ones for a transaction mined moments ago, skip
+//! the gap: the block time is public, while a gap would make one
+//! transaction's arrival depend on another's. Each waits its own random delay
+//! instead.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -27,6 +32,28 @@ use crate::wallet::PendingOutputPoiSubmitter;
 pub(crate) const MIN_ADMISSION_GAP: Duration = Duration::from_secs(20);
 pub(crate) const MAX_ADMISSION_GAP: Duration = Duration::from_mins(2);
 pub(crate) const MAX_OPEN_ROUTES: usize = 2;
+/// Covers `RailOxide`'s default poll interval, so that two transactions found by
+/// one poll look like two wallets that poll at different times.
+pub(crate) const MAX_LIVE_DELAY: Duration = Duration::from_secs(15);
+/// Oldest block that is still live. A wallet that was offline or suspended
+/// finds older ones together.
+const MAX_LIVE_BLOCK_AGE_SECS: u64 = 5 * 60;
+
+/// Whether a transaction found at the chain tip was mined while the wallet
+/// worker ran, and recently. All times are epoch seconds. A block slightly
+/// ahead of the local clock is recent.
+pub(crate) const fn is_live_block(block_timestamp: u64, worker_started_at: u64, now: u64) -> bool {
+    block_timestamp > worker_started_at
+        && now.saturating_sub(block_timestamp) <= MAX_LIVE_BLOCK_AGE_SECS
+}
+
+/// Whether an admission takes part in the spacing between transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoiSubmissionPacing {
+    /// A live submission: neither waits for the spacing nor restarts it.
+    Unspaced,
+    Spaced,
+}
 
 /// Opens routes that carry one Railgun transaction's PPOI submissions.
 #[async_trait]
@@ -80,6 +107,7 @@ pub(crate) struct PoiSubmissionSchedulerConfig {
     pub(crate) min_admission_gap: Duration,
     pub(crate) max_admission_gap: Duration,
     pub(crate) max_open_routes: usize,
+    pub(crate) max_live_delay: Duration,
 }
 
 impl Default for PoiSubmissionSchedulerConfig {
@@ -88,6 +116,7 @@ impl Default for PoiSubmissionSchedulerConfig {
             min_admission_gap: MIN_ADMISSION_GAP,
             max_admission_gap: MAX_ADMISSION_GAP,
             max_open_routes: MAX_OPEN_ROUTES,
+            max_live_delay: MAX_LIVE_DELAY,
         }
     }
 }
@@ -103,7 +132,7 @@ pub(crate) struct PoiSubmissionScheduler {
 }
 
 struct SchedulerState {
-    /// Earliest admission of a new transaction; `None` while idle.
+    /// Earliest spaced admission of a new transaction; `None` while idle.
     next_admission: Option<Instant>,
     open_routes: usize,
     active: HashMap<SubmissionKey, Weak<KeySlot>>,
@@ -151,11 +180,13 @@ impl PoiSubmissionScheduler {
     }
 
     /// Joins the transaction's active reservation without spacing, or admits
-    /// it when spacing has elapsed and a route slot is free. Never waits.
+    /// it when a route slot is free and, if `pacing` is spaced, spacing has
+    /// elapsed. Only a spaced admission restarts the spacing. Never waits.
     pub(crate) fn try_reserve(
         self: &Arc<Self>,
         chain_id: u64,
         railgun_txid: U256,
+        pacing: PoiSubmissionPacing,
     ) -> PoiSubmissionAdmission {
         let key = (chain_id, railgun_txid);
         let mut state = self.lock();
@@ -163,16 +194,19 @@ impl PoiSubmissionScheduler {
             return PoiSubmissionAdmission::Admitted(PoiSubmissionReservation { slot });
         }
         let now = Instant::now();
-        if let Some(next) = state.next_admission.filter(|next| now < *next) {
+        let spaced = pacing == PoiSubmissionPacing::Spaced;
+        if let Some(next) = state.next_admission.filter(|next| spaced && now < *next) {
             return PoiSubmissionAdmission::Deferred { until: Some(next) };
         }
         if state.open_routes >= self.config.max_open_routes {
             return PoiSubmissionAdmission::Deferred { until: None };
         }
-        let gap = state
-            .rng
-            .random_range(self.config.min_admission_gap..=self.config.max_admission_gap);
-        state.next_admission = Some(now + gap);
+        if spaced {
+            let gap = state
+                .rng
+                .random_range(self.config.min_admission_gap..=self.config.max_admission_gap);
+            state.next_admission = Some(now + gap);
+        }
         state.open_routes += 1;
         let slot = Arc::new(KeySlot {
             scheduler: Arc::clone(self),
@@ -188,6 +222,13 @@ impl PoiSubmissionScheduler {
     /// scheduler's generator.
     pub(crate) fn choose_index(&self, len: usize) -> usize {
         self.lock().rng.random_range(0..len)
+    }
+
+    /// Uniform random wait before a live submission asks for admission.
+    pub(crate) fn live_delay(&self) -> Duration {
+        self.lock()
+            .rng
+            .random_range(Duration::ZERO..=self.config.max_live_delay)
     }
 
     /// A receiver marked changed whenever a route slot frees.
@@ -357,7 +398,7 @@ pub(crate) mod test_support {
         PoiSubmissionRoute, PoiSubmissionRouteError, PoiSubmissionRouteProvider,
         PoiSubmissionRouting, PoiSubmissionScheduler, PoiSubmissionSchedulerConfig,
     };
-    use crate::chain::poi_submitter_test_support::RecordingPoiTransport;
+    use crate::chain::poi_submitter_test_support::{RecordingPoiTransport, ScriptedSend};
     use crate::wallet::PendingOutputPoiSubmitter;
 
     pub(crate) fn seeded_scheduler(seed: u64) -> Arc<PoiSubmissionScheduler> {
@@ -371,6 +412,7 @@ pub(crate) mod test_support {
     pub(crate) struct RecordingRoutes {
         opens: AtomicUsize,
         fail: AtomicBool,
+        fail_sends: AtomicBool,
         open_gate: watch::Sender<bool>,
         routes: Mutex<Vec<Arc<RecordingPoiTransport>>>,
     }
@@ -380,6 +422,7 @@ pub(crate) mod test_support {
             Arc::new(Self {
                 opens: AtomicUsize::new(0),
                 fail: AtomicBool::new(false),
+                fail_sends: AtomicBool::new(false),
                 open_gate: watch::channel(true).0,
                 routes: Mutex::default(),
             })
@@ -398,6 +441,9 @@ pub(crate) mod test_support {
                 Arc::new(
                     move |_client: reqwest::Client| -> Arc<dyn PendingOutputPoiSubmitter> {
                         let transport = Arc::new(RecordingPoiTransport::default());
+                        if recorder.fail_sends.load(Ordering::Acquire) {
+                            transport.script(ScriptedSend::Fail("unavailable"));
+                        }
                         recorder
                             .routes
                             .lock()
@@ -420,6 +466,11 @@ pub(crate) mod test_support {
 
         pub(crate) fn fail_opens(&self, fail: bool) {
             self.fail.store(fail, Ordering::Release);
+        }
+
+        /// While set, the first send over each route opened fails.
+        pub(crate) fn fail_sends(&self, fail: bool) {
+            self.fail_sends.store(fail, Ordering::Release);
         }
 
         /// While the gate is closed, opens wait.
@@ -452,14 +503,14 @@ mod tests {
 
     use super::test_support::{RecordingRoutes, seeded_scheduler};
     use super::{
-        MAX_ADMISSION_GAP, MIN_ADMISSION_GAP, PoiSubmissionAdmission, PoiSubmissionReservation,
-        PoiSubmissionScheduler,
+        MAX_ADMISSION_GAP, MIN_ADMISSION_GAP, PoiSubmissionAdmission, PoiSubmissionPacing,
+        PoiSubmissionReservation, PoiSubmissionScheduler, is_live_block,
     };
 
     const CHAIN_ID: u64 = 1;
 
     fn reserve(scheduler: &Arc<PoiSubmissionScheduler>, txid: u64) -> PoiSubmissionReservation {
-        match scheduler.try_reserve(CHAIN_ID, U256::from(txid)) {
+        match scheduler.try_reserve(CHAIN_ID, U256::from(txid), PoiSubmissionPacing::Spaced) {
             PoiSubmissionAdmission::Admitted(reservation) => reservation,
             PoiSubmissionAdmission::Deferred { until } => {
                 panic!("TXID {txid} deferred until {until:?}")
@@ -468,10 +519,50 @@ mod tests {
     }
 
     fn deferral(scheduler: &Arc<PoiSubmissionScheduler>, txid: u64) -> Option<Instant> {
-        match scheduler.try_reserve(CHAIN_ID, U256::from(txid)) {
+        match scheduler.try_reserve(CHAIN_ID, U256::from(txid), PoiSubmissionPacing::Spaced) {
             PoiSubmissionAdmission::Admitted(_) => panic!("TXID {txid} admitted"),
             PoiSubmissionAdmission::Deferred { until } => until,
         }
+    }
+
+    #[test]
+    fn only_a_recent_block_mined_after_the_worker_started_is_live() {
+        const STARTED: u64 = 1_000;
+        for (case, block_timestamp, now, live) in [
+            ("just mined", STARTED + 1, STARTED + 13, true),
+            ("ahead of the local clock", STARTED + 20, STARTED + 13, true),
+            ("five minutes old", STARTED + 1, STARTED + 301, true),
+            ("older than that", STARTED + 1, STARTED + 302, false),
+            ("mined before the start", STARTED - 1, STARTED + 13, false),
+        ] {
+            assert_eq!(is_live_block(block_timestamp, STARTED, now), live, "{case}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unspaced_submission_ignores_the_timer_but_not_the_route_limit() {
+        let scheduler = seeded_scheduler(0);
+        let _spaced = reserve(&scheduler, 1);
+        let until = deferral(&scheduler, 2);
+        assert!(until.is_some(), "the timer runs");
+
+        let unspaced =
+            |txid| scheduler.try_reserve(CHAIN_ID, U256::from(txid), PoiSubmissionPacing::Unspaced);
+        let PoiSubmissionAdmission::Admitted(_live) = unspaced(3) else {
+            panic!("the timer defers no unspaced submission");
+        };
+        assert_eq!(
+            deferral(&scheduler, 2),
+            until,
+            "the next spaced admission does not move"
+        );
+        assert!(
+            matches!(
+                unspaced(4),
+                PoiSubmissionAdmission::Deferred { until: None }
+            ),
+            "both routes are in use"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -549,7 +640,7 @@ mod tests {
         assert_eq!(routes.opens(), 1);
         assert!(
             matches!(
-                scheduler.try_reserve(CHAIN_ID + 1, U256::from(1)),
+                scheduler.try_reserve(CHAIN_ID + 1, U256::from(1), PoiSubmissionPacing::Spaced),
                 PoiSubmissionAdmission::Deferred { until: Some(_) }
             ),
             "the same TXID on another chain is another transaction"

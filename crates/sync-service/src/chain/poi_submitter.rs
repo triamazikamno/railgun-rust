@@ -5,9 +5,10 @@
 //! sends independent of the active wallet. With a route provider it sends
 //! each Railgun transaction's proofs over that transaction's isolated route,
 //! as the shared submission scheduler admits it, and the transaction stays
-//! admitted while any of its proofs waits or runs; otherwise it sends through
-//! the wallets' shared POI client. State is memory-only and ends at chain
-//! cancel or at each entry's TTL.
+//! admitted while any of its proofs waits or runs. A live output's first
+//! attempt waits a random delay instead of the scheduler's spacing. Without a
+//! route provider it sends through the wallets' shared POI client. State is
+//! memory-only and ends at chain cancel or at each entry's TTL.
 
 use std::collections::{HashMap, VecDeque, hash_map};
 use std::fmt;
@@ -30,7 +31,7 @@ use tracing::{debug, warn};
 
 use super::EVM_CHAIN_TYPE;
 use crate::poi_submission::{
-    PoiSubmissionAdmission, PoiSubmissionReservation, PoiSubmissionRouting,
+    PoiSubmissionAdmission, PoiSubmissionPacing, PoiSubmissionReservation, PoiSubmissionRouting,
 };
 use crate::types::GlobalPoiPolicy;
 use crate::wallet::{PendingOutputPoiSubmitter, WalletPoiRuntime, is_missing_railgun_txid_error};
@@ -50,7 +51,8 @@ const MAX_RETRY_BACKOFF: Duration = Duration::from_mins(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingOutputPoiSubmitIntent {
     /// Pending-tip observation of the output; never overrides a finalized position.
-    Tentative,
+    /// `live` says whether its block passed [`crate::poi_submission::is_live_block`].
+    Tentative { live: bool },
     /// First submission after the wallet's finalized observation.
     Missing,
     /// Resubmission after the wallet's retry window elapsed without validation.
@@ -519,9 +521,18 @@ struct Attempt {
     /// keeps it admitted until this attempt starts, is cancelled or expires.
     /// The started send owns it instead.
     reservation: Option<PoiSubmissionReservation>,
+    pacing: PoiSubmissionPacing,
+    /// End of a live attempt's random delay, until the driver has handled it.
+    /// Joining the transaction's active reservation does not wait for it.
+    not_before: Option<Instant>,
 }
 
 impl Attempt {
+    /// Whether it has `pacing` and is not waiting for its own delay.
+    fn is_ready(&self, pacing: PoiSubmissionPacing) -> bool {
+        self.pacing == pacing && self.not_before.is_none()
+    }
+
     /// Aborts a running send. A queued one drops its reservation and is
     /// skipped when dequeued.
     fn cancel(self) {
@@ -536,24 +547,23 @@ struct Backoff {
     retry_at: Option<Instant>,
 }
 
-/// Railgun TXID of queued attempt `id` of `commitment`, or `None` once that
-/// attempt was cancelled, superseded or started.
-fn queued_txid(
+/// Queued attempt `id` of `commitment`, unless it was cancelled, superseded
+/// or started.
+fn queued_attempt(
     entries: &HashMap<FixedBytes<32>, Entry>,
     commitment: FixedBytes<32>,
     id: u64,
-) -> Option<U256> {
-    let attempt = entries
+) -> Option<&Attempt> {
+    entries
         .get(&commitment)?
         .placement
         .as_ref()?
         .attempt
-        .as_ref()?;
-    (attempt.id == id && attempt.running.is_none()).then_some(attempt.context.railgun_txid)
+        .as_ref()
+        .filter(|attempt| attempt.id == id && attempt.running.is_none())
 }
 
-/// Queued attempt `id` of `commitment`, unless it was cancelled, superseded
-/// or started.
+/// [`queued_attempt`], mutably.
 fn queued_attempt_mut(
     entries: &mut HashMap<FixedBytes<32>, Entry>,
     commitment: FixedBytes<32>,
@@ -603,12 +613,14 @@ impl DriverState {
         self.entries
             .values()
             .flat_map(|entry| {
-                let retry_at = entry
-                    .placement
-                    .as_ref()
+                let placement = entry.placement.as_ref();
+                let retry_at = placement
                     .and_then(|placement| placement.backoff.as_ref())
                     .and_then(|backoff| backoff.retry_at);
-                [Some(entry.expires_at), retry_at]
+                let not_before = placement
+                    .and_then(|placement| placement.attempt.as_ref())
+                    .and_then(|attempt| attempt.not_before);
+                [Some(entry.expires_at), retry_at, not_before]
             })
             .flatten()
             .chain(self.admission_retry_at)
@@ -657,7 +669,7 @@ impl DriverState {
                     entry.place_finalized(observed.output);
                     if !entry.current_tuple_settled() {
                         sends += 1;
-                        self.queue_send(observed.commitment);
+                        self.queue_send(observed.commitment, false);
                     }
                 }
                 // Started once the whole batch is queued, so that its first
@@ -707,7 +719,8 @@ impl DriverState {
                     .as_ref()
                     .is_some_and(|placement| placement.finalized);
                 // A tentative handoff after finalization changes nothing, including the context.
-                if !(finalized && intent == PendingOutputPoiSubmitIntent::Tentative) {
+                if !(finalized && matches!(intent, PendingOutputPoiSubmitIntent::Tentative { .. }))
+                {
                     entry.replace_context(context);
                 }
                 (entry, finalized)
@@ -718,8 +731,8 @@ impl DriverState {
         };
         entry.expires_at = expires_at;
         let send = match intent {
-            PendingOutputPoiSubmitIntent::Tentative if finalized => false,
-            PendingOutputPoiSubmitIntent::Tentative => {
+            PendingOutputPoiSubmitIntent::Tentative { .. } if finalized => false,
+            PendingOutputPoiSubmitIntent::Tentative { .. } => {
                 if entry
                     .placement
                     .as_ref()
@@ -743,7 +756,9 @@ impl DriverState {
             }
         };
         if send {
-            self.request_send(commitment);
+            let live = intent == PendingOutputPoiSubmitIntent::Tentative { live: true };
+            self.queue_send(commitment, live);
+            self.start_queued_sends();
         }
         let failure = self.entries.get(&commitment).and_then(|entry| {
             let placement = entry.placement.as_ref()?;
@@ -765,15 +780,11 @@ impl DriverState {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Queues a send of the entry's current tuple and starts what may start.
-    fn request_send(&mut self, commitment: FixedBytes<32>) {
-        self.queue_send(commitment);
-        self.start_queued_sends();
-    }
-
     /// Queues a send of the entry's current tuple, replacing an attempt for
-    /// other lists at the same position.
-    fn queue_send(&mut self, commitment: FixedBytes<32>) {
+    /// other lists at the same position. When routed, a `live` send waits a
+    /// random delay instead of the spacing, unless an earlier attempt at the
+    /// position failed: an outage makes several retries ready together.
+    fn queue_send(&mut self, commitment: FixedBytes<32>, live: bool) {
         let Some(entry) = self.entries.get_mut(&commitment) else {
             return;
         };
@@ -783,9 +794,17 @@ impl DriverState {
         if placement.in_flight(&entry.lists) {
             return;
         }
+        let mut live = live && placement.failure.is_none();
         if let Some(previous) = placement.attempt.take() {
+            // A failed route open leaves no failure, only a spaced attempt.
+            live &= previous.pacing == PoiSubmissionPacing::Unspaced;
             previous.cancel();
         }
+        let not_before = self
+            .routing
+            .as_ref()
+            .filter(|_| live)
+            .map(|routing| Instant::now() + routing.scheduler.live_delay());
         let id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.wrapping_add(1);
         placement.attempt = Some(Attempt {
@@ -794,6 +813,12 @@ impl DriverState {
             lists: entry.lists.clone(),
             running: None,
             reservation: None,
+            pacing: if not_before.is_some() {
+                PoiSubmissionPacing::Unspaced
+            } else {
+                PoiSubmissionPacing::Spaced
+            },
+            not_before,
         });
         if let Some(backoff) = placement.backoff.as_mut() {
             backoff.retry_at = None;
@@ -816,13 +841,15 @@ impl DriverState {
 
     /// Starts queued attempts that hold their transaction's reservation, then
     /// admits one uniformly random queued transaction at a time until the
-    /// scheduler defers. Deferred attempts stay queued with their state
-    /// untouched.
+    /// scheduler defers. Live transactions whose delay has ended go first, so
+    /// that a spaced one waiting for its gap does not hold them up; only a
+    /// full route limit defers them, and that defers spaced ones too.
+    /// Deferred attempts stay queued with their state untouched.
     fn start_routed_sends(&mut self, routing: &PoiSubmissionRouting) {
-        self.admission_retry_at = None;
+        let logged_until = self.admission_retry_at.take();
         let entries = &self.entries;
         self.queue
-            .retain(|&(commitment, id)| queued_txid(entries, commitment, id).is_some());
+            .retain(|&(commitment, id)| queued_attempt(entries, commitment, id).is_some());
         self.hold_live_reservations(routing);
         while self.running.len() < MAX_IN_FLIGHT_SENDS {
             let entries = &mut self.entries;
@@ -841,19 +868,17 @@ impl DriverState {
                 self.spawn_send(commitment, id, Some((routing.clone(), reservation)));
                 continue;
             }
-            let mut txids = Vec::<U256>::new();
-            for &(commitment, id) in &self.queue {
-                if let Some(txid) = queued_txid(&self.entries, commitment, id)
-                    && !txids.contains(&txid)
-                {
-                    txids.push(txid);
-                }
+            let mut pacing = PoiSubmissionPacing::Unspaced;
+            let mut txids = self.ready_txids(pacing);
+            if txids.is_empty() {
+                pacing = PoiSubmissionPacing::Spaced;
+                txids = self.ready_txids(pacing);
             }
             if txids.is_empty() {
                 return;
             }
             let txid = txids[routing.scheduler.choose_index(txids.len())];
-            match routing.scheduler.try_reserve(self.chain_id, txid) {
+            match routing.scheduler.try_reserve(self.chain_id, txid, pacing) {
                 PoiSubmissionAdmission::Admitted(admitted) => {
                     // Every queued attempt of the transaction takes the
                     // admission before any of them starts.
@@ -862,10 +887,36 @@ impl DriverState {
                 }
                 PoiSubmissionAdmission::Deferred { until } => {
                     self.admission_retry_at = until;
+                    // One line per gap, however often the driver looks.
+                    if until.is_none() || until != logged_until {
+                        debug!(
+                            chain_id = self.chain_id,
+                            ?pacing,
+                            retry_in_secs = until.map(|until| {
+                                until.saturating_duration_since(Instant::now()).as_secs()
+                            }),
+                            "chain PPOI send deferred by the submission scheduler"
+                        );
+                    }
                     return;
                 }
             }
         }
+    }
+
+    /// Distinct TXIDs of the queued attempts with `pacing` that are not
+    /// waiting for their own delay.
+    fn ready_txids(&self, pacing: PoiSubmissionPacing) -> Vec<U256> {
+        let mut txids = Vec::new();
+        for &(commitment, id) in &self.queue {
+            if let Some(attempt) = queued_attempt(&self.entries, commitment, id)
+                && attempt.is_ready(pacing)
+                && !txids.contains(&attempt.context.railgun_txid)
+            {
+                txids.push(attempt.context.railgun_txid);
+            }
+        }
+        txids
     }
 
     /// Gives each queued attempt its transaction's live reservation, or
@@ -963,7 +1014,7 @@ impl DriverState {
     }
 
     /// Queues a started attempt again after its route failed to open,
-    /// recording no failure or backoff.
+    /// recording no failure or backoff. It is spaced from now on.
     fn requeue_send(&mut self, commitment: FixedBytes<32>, id: u64) {
         let Some(attempt) = self
             .entries
@@ -975,6 +1026,8 @@ impl DriverState {
             return;
         };
         attempt.running = None;
+        attempt.pacing = PoiSubmissionPacing::Spaced;
+        attempt.not_before = None;
         self.queue.push_back((commitment, id));
         debug!(
             chain_id = self.chain_id,
@@ -1071,7 +1124,17 @@ impl DriverState {
             })
             .collect::<Vec<_>>();
         for commitment in due {
-            self.queue_send(commitment);
+            self.queue_send(commitment, false);
+        }
+        // Running attempts too: one that joined another output's route starts
+        // before its delay ends. A passed time left set would keep waking the
+        // driver.
+        for attempt in self
+            .entries
+            .values_mut()
+            .filter_map(|entry| entry.placement.as_mut()?.attempt.as_mut())
+        {
+            attempt.not_before = attempt.not_before.filter(|not_before| *not_before > now);
         }
         // Also retries admission once its spacing ends.
         self.start_queued_sends();
@@ -1129,6 +1192,21 @@ pub(crate) mod test_support {
         pub(crate) fn transact_sends(&self) -> Vec<(u64, FixedBytes<32>)> {
             self.transact_sends.lock().expect("sends lock").clone()
         }
+
+        async fn scripted_result(&self) -> Result<(), PoiError> {
+            let scripted = self.script.lock().expect("script lock").pop_front();
+            match scripted {
+                None => Ok(()),
+                Some(ScriptedSend::Fail(message)) => Err(PoiError::RpcRequest {
+                    source: PoiRpcError::JsonRpc {
+                        code: -32000,
+                        message: message.to_string(),
+                        data: None,
+                    },
+                }),
+                Some(ScriptedSend::Stall) => std::future::pending().await,
+            }
+        }
     }
 
     #[async_trait]
@@ -1152,18 +1230,7 @@ pub(crate) mod test_support {
                     .copied()
                     .collect(),
             });
-            let scripted = self.script.lock().expect("script lock").pop_front();
-            match scripted {
-                None => Ok(()),
-                Some(ScriptedSend::Fail(message)) => Err(PoiError::RpcRequest {
-                    source: PoiRpcError::JsonRpc {
-                        code: -32000,
-                        message: message.to_string(),
-                        data: None,
-                    },
-                }),
-                Some(ScriptedSend::Stall) => std::future::pending().await,
-            }
+            self.scripted_result().await
         }
 
         async fn submit_transact_proof(
@@ -1179,7 +1246,7 @@ pub(crate) mod test_support {
                 .lock()
                 .expect("sends lock")
                 .push((txid_merkleroot_index, *list_key));
-            Ok(())
+            self.scripted_result().await
         }
     }
 }
@@ -1194,16 +1261,20 @@ mod tests {
     use broadcaster_core::transact::DEFAULT_TXID_VERSION;
     use poi::poi::SingleCommitmentProofContext;
     use tokio::task::JoinHandle;
+    use tokio::time::Instant;
     use tokio_util::sync::CancellationToken;
 
     use super::test_support::{RecordedSend, RecordingPoiTransport, ScriptedSend};
     use super::{
-        ChainPoiSubmitterDriver, ChainPoiSubmitterHandle, EVM_CHAIN_TYPE, INITIAL_RETRY_BACKOFF,
-        ObservedOutput, OutputPosition, PendingOutputPoiHandoff, PendingOutputPoiHandoffFailure,
-        PendingOutputPoiSubmitIntent,
+        ChainPoiSubmitterDriver, ChainPoiSubmitterHandle, EVM_CHAIN_TYPE, Handoff,
+        INITIAL_RETRY_BACKOFF, ObservedOutput, OutputPosition, PendingOutputPoiHandoff,
+        PendingOutputPoiHandoffFailure, PendingOutputPoiSubmitIntent,
     };
     use crate::poi_submission::test_support::{RecordingRoutes, seeded_scheduler};
-    use crate::poi_submission::{MAX_ADMISSION_GAP, MIN_ADMISSION_GAP, PoiSubmissionAdmission};
+    use crate::poi_submission::{
+        MAX_ADMISSION_GAP, MAX_LIVE_DELAY, MIN_ADMISSION_GAP, PoiSubmissionAdmission,
+        PoiSubmissionPacing, PoiSubmissionScheduler, PoiSubmissionSchedulerConfig,
+    };
     use crate::wallet::PendingOutputPoiSubmitter;
 
     const CHAIN_ID: u64 = 1;
@@ -1225,17 +1296,29 @@ mod tests {
 
         /// Sends over per-TXID routes admitted by a scheduler seeded with `seed`.
         fn spawn_routed(seed: u64) -> Self {
-            Self::spawn_with(Some(seed))
+            Self::spawn_with(Some(seeded_scheduler(seed)))
         }
 
-        fn spawn_with(seed: Option<u64>) -> Self {
+        /// Routed, with every admission gap exactly `gap`.
+        fn spawn_with_gap(gap: Duration) -> Self {
+            Self::spawn_with(Some(PoiSubmissionScheduler::new(
+                PoiSubmissionSchedulerConfig {
+                    min_admission_gap: gap,
+                    max_admission_gap: gap,
+                    ..PoiSubmissionSchedulerConfig::default()
+                },
+                rand::SeedableRng::seed_from_u64(0),
+            )))
+        }
+
+        fn spawn_with(scheduler: Option<Arc<PoiSubmissionScheduler>>) -> Self {
             let transport = Arc::new(RecordingPoiTransport::default());
             let routes = RecordingRoutes::new();
             let cancel = CancellationToken::new();
             let (handle, driver) = ChainPoiSubmitterDriver::new(
                 CHAIN_ID,
                 Arc::clone(&transport) as Arc<dyn PendingOutputPoiSubmitter>,
-                seed.map(|seed| routes.routing(seeded_scheduler(seed))),
+                scheduler.map(|scheduler| routes.routing(scheduler)),
             );
             Self {
                 handle,
@@ -1384,7 +1467,7 @@ mod tests {
         harness.prepare().await;
 
         let tentative = harness
-            .hand_off(PendingOutputPoiSubmitIntent::Tentative, 5)
+            .hand_off(PendingOutputPoiSubmitIntent::Tentative { live: false }, 5)
             .await;
         harness.observe(5).await;
         assert!(tentative.is_ok());
@@ -1407,7 +1490,7 @@ mod tests {
 
         harness.observe(5).await;
         let tentative = harness
-            .hand_off(PendingOutputPoiSubmitIntent::Tentative, 9)
+            .hand_off(PendingOutputPoiSubmitIntent::Tentative { live: false }, 9)
             .await;
         assert!(tentative.is_ok());
         assert_eq!(
@@ -1493,7 +1576,7 @@ mod tests {
         harness.transport.script(ScriptedSend::Stall);
 
         harness
-            .hand_off(PendingOutputPoiSubmitIntent::Tentative, 5)
+            .hand_off(PendingOutputPoiSubmitIntent::Tentative { live: false }, 5)
             .await
             .expect("tentative handoff");
         harness.observe(5).await;
@@ -1512,7 +1595,7 @@ mod tests {
         harness.prepare().await;
         tokio::time::advance(Duration::from_mins(10)).await;
         harness
-            .hand_off(PendingOutputPoiSubmitIntent::Tentative, 5)
+            .hand_off(PendingOutputPoiSubmitIntent::Tentative { live: false }, 5)
             .await
             .expect("tentative handoff");
         tokio::time::advance(Duration::from_mins(10)).await;
@@ -1702,7 +1785,7 @@ mod tests {
             .await;
         tokio::time::advance(MAX_ADMISSION_GAP).await;
         let PoiSubmissionAdmission::Admitted(admitted) =
-            scheduler.try_reserve(CHAIN_ID, U256::from(1))
+            scheduler.try_reserve(CHAIN_ID, U256::from(1), PoiSubmissionPacing::Spaced)
         else {
             panic!("TXID 1 is admitted");
         };
@@ -1722,7 +1805,7 @@ mod tests {
         assert!(scheduler.join(CHAIN_ID, U256::from(1)).is_none());
         assert!(
             matches!(
-                scheduler.try_reserve(CHAIN_ID, U256::from(3)),
+                scheduler.try_reserve(CHAIN_ID, U256::from(3), PoiSubmissionPacing::Spaced),
                 PoiSubmissionAdmission::Admitted(_)
             ),
             "the expired output frees its route slot"
@@ -1822,5 +1905,177 @@ mod tests {
         );
         assert_eq!(harness.routes.opens(), 2);
         harness.stop().await;
+    }
+
+    const LIVE: PendingOutputPoiSubmitIntent =
+        PendingOutputPoiSubmitIntent::Tentative { live: true };
+
+    #[tokio::test(start_paused = true)]
+    async fn live_outputs_open_routes_after_their_own_delays_without_spacing() {
+        let outputs = [(1, 1), (2, 1), (3, 2), (4, 3)].map(|(byte, txid)| (commitment(byte), txid));
+        // The outputs draw their delays in handoff order. TXID 1 must get one
+        // of the two routes, so that its later output joins before its own
+        // delay ends.
+        let seed = (0..64)
+            .find(|&seed| {
+                let scheduler = seeded_scheduler(seed);
+                let delays = outputs.map(|_| scheduler.live_delay());
+                delays[0].min(delays[1]) < delays[2].max(delays[3])
+            })
+            .expect("a seed that admits TXID 1 first or second");
+        let transport = Arc::new(RecordingPoiTransport::default());
+        let routes = RecordingRoutes::new();
+        let (handle, mut driver) = ChainPoiSubmitterDriver::new(
+            CHAIN_ID,
+            Arc::clone(&transport) as Arc<dyn PendingOutputPoiSubmitter>,
+            Some(routes.routing(seeded_scheduler(seed))),
+        );
+        routes.set_open_gate(false);
+        for (commitment, txid) in outputs {
+            let handed_off = driver.state.handle_handoff(Handoff {
+                intent: LIVE,
+                matches_context: true,
+                chain_type: EVM_CHAIN_TYPE,
+                chain_id: CHAIN_ID,
+                context: context_for(commitment, txid),
+                output: OutputPosition {
+                    tree: 0,
+                    position: 1,
+                },
+            });
+            assert!(handed_off.is_ok());
+        }
+
+        let last = Instant::now() + MAX_LIVE_DELAY;
+        let mut opened_at = Vec::new();
+        // Bounded by the number of delays: a passed one that stays set would
+        // wake the driver forever.
+        for _ in outputs {
+            let Some(deadline) = driver
+                .state
+                .next_deadline()
+                .filter(|deadline| *deadline <= last)
+            else {
+                break;
+            };
+            tokio::time::sleep_until(deadline).await;
+            driver.state.handle_deadline();
+            tokio::task::yield_now().await;
+            if routes.opens() > opened_at.len() {
+                opened_at.push(Instant::now());
+            }
+        }
+        assert_eq!(opened_at.len(), 2, "the route limit still holds");
+        assert!(opened_at[0] < opened_at[1], "each transaction's own delay");
+        assert_eq!(routes.opens(), 2);
+        assert!(
+            driver
+                .state
+                .next_deadline()
+                .is_some_and(|deadline| deadline > last),
+            "no passed delay stays set, not even a running output's"
+        );
+
+        let cancel = CancellationToken::new();
+        let harness = Harness {
+            handle,
+            transport,
+            routes,
+            driver: driver.spawn(cancel.clone()),
+            cancel,
+        };
+        release_opens(&harness).await;
+        assert_eq!(
+            sorted_routes(&harness),
+            vec![
+                vec![outputs[0].0, outputs[1].0],
+                vec![outputs[2].0],
+                vec![outputs[3].0],
+            ],
+            "every output is sent, each transaction over its own route"
+        );
+        assert_eq!(harness.routes.opens(), 3);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_output_overtakes_spaced_ones_without_moving_their_timer() {
+        let rest = Duration::from_secs(45);
+        let gap = MAX_LIVE_DELAY + rest;
+        let harness = Harness::spawn_with_gap(gap);
+        let spaced = [1, 2, 3, 4].map(|byte| (commitment(byte), u64::from(byte)));
+        harness
+            .prepare_contexts(
+                spaced
+                    .map(|(commitment, txid)| context_for(commitment, txid))
+                    .into(),
+            )
+            .await;
+        harness.observe_at(&spaced).await;
+        assert_eq!(harness.routes.opens(), 1, "three wait for the timer");
+
+        let live = commitment(5);
+        harness
+            .hand_off_context(LIVE, context_for(live, 5), 5)
+            .await
+            .expect("live handoff");
+        tokio::time::advance(MAX_LIVE_DELAY).await;
+        harness.settle().await;
+        let routed = harness.routed_commitments();
+        assert_eq!(routed.len(), 2, "only the live output is sent");
+        assert_eq!(routed[1], vec![live]);
+
+        tokio::time::advance(rest).await;
+        harness.settle().await;
+        assert_eq!(
+            harness.routed_commitments().len(),
+            3,
+            "the next spaced output is sent when the timer ends"
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_output_is_spaced_after_a_failed_send_or_route_open() {
+        let most_of_rest = Duration::from_secs(44);
+        let gap = MAX_LIVE_DELAY + most_of_rest + Duration::from_secs(1);
+        for route_fails in [false, true] {
+            let harness = Harness::spawn_with_gap(gap);
+            let (spaced, live) = (commitment(1), commitment(2));
+            harness.prepare_contexts(vec![context_for(spaced, 1)]).await;
+            harness.observe_at(&[(spaced, 1)]).await;
+
+            harness.routes.fail_opens(route_fails);
+            harness.routes.fail_sends(!route_fails);
+            harness
+                .hand_off_context(LIVE, context_for(live, 2), 2)
+                .await
+                .expect("live handoff");
+            tokio::time::advance(MAX_LIVE_DELAY).await;
+            harness.settle().await;
+            assert_eq!(harness.routes.opens(), 2, "the live attempt was made");
+            harness.routes.fail_opens(false);
+            harness.routes.fail_sends(false);
+
+            // The wallet hands off again before the timer ends. After a failed
+            // send this queues the next attempt and reports the failure.
+            let repeated = harness
+                .hand_off_context(LIVE, context_for(live, 2), 2)
+                .await;
+            assert_eq!(repeated.is_ok(), route_fails);
+            tokio::time::advance(most_of_rest).await;
+            harness.settle().await;
+            assert_eq!(
+                harness.routes.opens(),
+                2,
+                "the next attempt waits for the timer (route_fails: {route_fails})"
+            );
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            harness.settle().await;
+            assert_eq!(harness.routes.opens(), 3);
+            assert_eq!(harness.routed_commitments().last(), Some(&vec![live]));
+            harness.stop().await;
+        }
     }
 }

@@ -95,6 +95,7 @@ pub(super) fn spawn_pending_output_poi_tentative_job(
     poi_submitter: &ChainPoiSubmitterHandle,
     active_list_keys: &[FixedBytes<32>],
     candidates: Vec<PendingOutputPoiTentativeCandidate>,
+    worker_started_at: u64,
 ) {
     let handle = handle.clone();
     let cancel = cancel.clone();
@@ -119,6 +120,7 @@ pub(super) fn spawn_pending_output_poi_tentative_job(
             &cfg,
             &active_list_keys,
             &candidates,
+            worker_started_at,
             &private_poi,
         )
         .await;

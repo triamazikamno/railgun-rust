@@ -83,8 +83,8 @@ use crate::chain::{
 use crate::indexed_artifacts::{ChainScope, ChainType};
 use crate::poi_submission::test_support::{RecordingRoutes, seeded_scheduler};
 use crate::poi_submission::{
-    MAX_ADMISSION_GAP, PoiSubmissionAdmission, PoiSubmissionRouting, PoiSubmissionScheduler,
-    PoiSubmissionSchedulerConfig,
+    MAX_ADMISSION_GAP, PoiSubmissionAdmission, PoiSubmissionPacing, PoiSubmissionRouting,
+    PoiSubmissionScheduler, PoiSubmissionSchedulerConfig,
 };
 use crate::txid_cache::TxidPublicCacheTransaction;
 use crate::txid_cache::{TxidPublicCacheKey, seed_verified_artifact_bound_for_test};
@@ -501,6 +501,8 @@ struct PartialUnshieldFixture {
     submitter: Arc<RecordingPendingOutputPoiSubmitter>,
     /// Per-transaction routes for the fixture's submissions; `None` uses `submitter`.
     routing: Option<PoiSubmissionRouting>,
+    /// Start of the wallet worker for early submissions, in epoch seconds.
+    worker_started_at: u64,
 }
 
 impl PartialUnshieldFixture {

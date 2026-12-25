@@ -360,11 +360,12 @@ async fn routed_deferred_forced_intent_keeps_its_kind() {
             min_admission_gap: Duration::ZERO,
             max_admission_gap: Duration::ZERO,
             max_open_routes: 1,
+            ..PoiSubmissionSchedulerConfig::default()
         },
         rand::SeedableRng::seed_from_u64(0),
     );
     let PoiSubmissionAdmission::Admitted(other) =
-        scheduler.try_reserve(cfg.chain.chain_id, U256::MAX)
+        scheduler.try_reserve(cfg.chain.chain_id, U256::MAX, PoiSubmissionPacing::Spaced)
     else {
         panic!("an idle scheduler admits");
     };
@@ -436,7 +437,12 @@ async fn routed_deferred_forced_intent_keeps_its_kind() {
     drop(other);
     // An unshield of the same transaction is admitted first and sends nothing.
     let unshield = private_poi
-        .reserve_transact_route(cfg.chain.chain_id, U256::from(1), None)
+        .reserve_transact_route(
+            cfg.chain.chain_id,
+            U256::from(1),
+            None,
+            PoiSubmissionPacing::Spaced,
+        )
         .await
         .expect("unshield admitted");
     drop(unshield);
@@ -501,7 +507,12 @@ async fn reset_leaves_obsolete_forced_deferrals_with_the_old_job() {
     // The obsolete job's route fails to open only after the reset.
     assert!(
         obsolete_job
-            .reserve_transact_route(1, U256::from(1), Some(DeferredForceKind::ForceMatching),)
+            .reserve_transact_route(
+                1,
+                U256::from(1),
+                Some(DeferredForceKind::ForceMatching),
+                PoiSubmissionPacing::Spaced,
+            )
             .await
             .is_err()
     );
@@ -514,7 +525,12 @@ async fn reset_leaves_obsolete_forced_deferrals_with_the_old_job() {
 
     assert!(
         next_job
-            .reserve_transact_route(1, U256::from(2), Some(DeferredForceKind::RetrySubmitted),)
+            .reserve_transact_route(
+                1,
+                U256::from(2),
+                Some(DeferredForceKind::RetrySubmitted),
+                PoiSubmissionPacing::Spaced,
+            )
             .await
             .is_err()
     );
@@ -562,6 +578,7 @@ async fn reset_interrupts_route_open_and_bars_obsolete_admission() {
                 1,
                 U256::from(1),
                 Some(DeferredForceKind::ForceMatching),
+                PoiSubmissionPacing::Spaced,
             ),
         ),
         async {
@@ -582,7 +599,12 @@ async fn reset_interrupts_route_open_and_bars_obsolete_admission() {
     tokio::time::advance(MAX_ADMISSION_GAP).await;
     assert!(
         obsolete_job
-            .reserve_transact_route(1, U256::from(3), Some(DeferredForceKind::ForceMatching))
+            .reserve_transact_route(
+                1,
+                U256::from(3),
+                Some(DeferredForceKind::ForceMatching),
+                PoiSubmissionPacing::Spaced,
+            )
             .await
             .is_err()
     );
@@ -593,7 +615,7 @@ async fn reset_interrupts_route_open_and_bars_obsolete_admission() {
     );
     assert!(
         job_clients(&current)
-            .reserve_transact_route(1, U256::from(2), None)
+            .reserve_transact_route(1, U256::from(2), None, PoiSubmissionPacing::Spaced)
             .await
             .is_ok(),
         "the slot is free and no admission gap was consumed"

@@ -7,7 +7,8 @@ use crate::chain::{
     PendingOutputPoiHandoff, PendingOutputPoiHandoffFailure, PendingOutputPoiSubmitIntent,
 };
 use crate::poi_submission::{
-    PoiSubmissionAdmission, PoiSubmissionPermit, PoiSubmissionRouteError, PoiSubmissionRouting,
+    PoiSubmissionAdmission, PoiSubmissionPacing, PoiSubmissionPermit, PoiSubmissionRouteError,
+    PoiSubmissionRouting,
 };
 use std::convert::Infallible;
 use std::fmt;
@@ -243,6 +244,13 @@ impl WalletPrivatePoiClients {
         self.forced_deferrals.txids().remove(&railgun_txid);
     }
 
+    /// Random wait before a live submission; `None` without a route provider.
+    pub(crate) fn live_delay(&self) -> Option<Duration> {
+        self.routing
+            .as_ref()
+            .map(|routing| routing.scheduler.live_delay())
+    }
+
     /// Admits one transaction's transact proofs. Without a route provider this
     /// always succeeds and sends over the shared client. With one, a deferral,
     /// failed route open or invalidated authority sends nothing; a `forced`
@@ -254,6 +262,7 @@ impl WalletPrivatePoiClients {
         chain_id: u64,
         railgun_txid: U256,
         forced: Option<DeferredForceKind>,
+        pacing: PoiSubmissionPacing,
     ) -> Result<TransactProofRoute, TransactProofsDeferred> {
         let Some(routing) = &self.routing else {
             return Ok(TransactProofRoute {
@@ -267,7 +276,10 @@ impl WalletPrivatePoiClients {
             .effects
             .gate
             .dispatch::<_, _, Infallible>(async {
-                match routing.scheduler.try_reserve(chain_id, railgun_txid) {
+                match routing
+                    .scheduler
+                    .try_reserve(chain_id, railgun_txid, pacing)
+                {
                     PoiSubmissionAdmission::Admitted(reservation) => {
                         reservation.open(routing).await.map_err(|error| {
                             debug!(
@@ -278,7 +290,19 @@ impl WalletPrivatePoiClients {
                             None
                         })
                     }
-                    PoiSubmissionAdmission::Deferred { until } => Err(until),
+                    PoiSubmissionAdmission::Deferred { until } => {
+                        debug!(
+                            chain_id,
+                            ?pacing,
+                            retry_in_secs = until.map(|until| {
+                                until
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .as_secs()
+                            }),
+                            "transact proofs deferred by the submission scheduler"
+                        );
+                        Err(until)
+                    }
                 }
             })
             .await;

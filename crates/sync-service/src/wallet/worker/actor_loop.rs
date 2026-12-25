@@ -58,6 +58,8 @@ pub(super) struct WalletActorLoop<'a> {
     pub(super) indexed_artifact_source: Option<IndexedArtifactSourceConfig>,
     pub(super) forest: Arc<RwLock<MerkleForest>>,
     pub(super) worker_started: Instant,
+    /// `worker_started` in epoch seconds, to compare with block timestamps.
+    pub(super) worker_started_at: u64,
     pub(super) last_poi_corpus_revision: PoiCorpusRevision,
     pub(super) blocked_shield_refresh_pending: bool,
     pub(super) poi_status_client: Option<&'a PoiRpcClient>,
