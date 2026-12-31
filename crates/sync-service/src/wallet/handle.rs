@@ -143,6 +143,7 @@ pub struct WalletHandle {
     pub(super) observation_rx: watch::Receiver<WalletObservation>,
     pub rev_rx: watch::Receiver<u64>,
     pub poi_refreshing_rx: watch::Receiver<bool>,
+    pub(super) ppoi_submissions: watch::Sender<usize>,
     pub indexed_catch_up_rx: watch::Receiver<Option<WalletIndexedCatchUpStatus>>,
     pub(super) pending_overlay_tx: mpsc::Sender<WalletPendingOverlayRequest>,
     pub(super) private_request_tx: mpsc::Sender<WalletPrivateRequest>,
@@ -603,6 +604,15 @@ impl WalletHandle {
     #[must_use]
     pub fn subscribe_observation(&self) -> watch::Receiver<WalletObservation> {
         self.observation_rx.clone()
+    }
+
+    /// Number of this actor's in-flight PPOI submissions. Includes early and finalized
+    /// transact proofs, and single-commitment handoffs only until the chain accepts them.
+    /// This is live activity, independent of status reads, proof preparation, queued
+    /// chain work and durable verification. A return to zero does not imply success.
+    #[must_use]
+    pub fn subscribe_ppoi_submissions(&self) -> watch::Receiver<usize> {
+        self.ppoi_submissions.subscribe()
     }
 
     /// Authority reset generation for token revalidation and actor minting.

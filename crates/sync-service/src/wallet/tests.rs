@@ -303,6 +303,7 @@ fn wallet_config(nullifying_key: U256) -> WalletConfig {
         spending_public_key: None,
         progress_tx: None,
         cache_store: None,
+        proof_maintenance: true,
         poi_recovery_prover: None,
         use_indexed_wallet_catch_up: true,
     }
@@ -433,6 +434,7 @@ fn test_wallet_handle(utxos: Vec<WalletUtxo>) -> TestWalletHandle {
         observation_rx,
         rev_rx,
         poi_refreshing_rx,
+        ppoi_submissions: watch::Sender::new(0),
         indexed_catch_up_rx,
         pending_overlay_tx,
         private_request_tx,
@@ -548,6 +550,8 @@ impl PartialUnshieldFixture {
 enum UnshieldFixtureShape {
     /// The fee and change PPOIs are Valid locally.
     OutputsValid,
+    /// The fee is Valid but recovery of change still needs the fee note.
+    FeeValid,
     /// Compatible pending contexts cover the fee and change.
     OutputsCovered,
     /// A full unshield with no private outputs, optionally spending a Shield-blocked input. The
@@ -579,6 +583,7 @@ mod saved_poi_migration_tests;
 mod external_pending_output;
 mod force_resubmit;
 mod output_recovery;
+mod paused_proofs;
 mod pending_output;
 mod poi_status;
 mod recovered_outgoing;

@@ -373,7 +373,8 @@ async fn committed_corpus_revision_publishes_syncing_before_blocked_refresh_comm
         })
         .expect("open db"),
     );
-    let cfg = wallet_config();
+    let mut cfg = wallet_config();
+    cfg.proof_maintenance = false;
     let list_key = default_active_poi_list_keys()[0];
     let mut wallet_utxo = test_wallet_utxo(100, 7);
     let blinded_commitment = wallet_utxo.utxo.poi.blinded_commitment;

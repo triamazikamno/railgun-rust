@@ -104,14 +104,14 @@ impl LiveForestFixture {
         configure(&mut chain);
         let public_data_plane =
             ChainPublicDataPlane::new(Arc::clone(&db), Arc::new(AtomicU64::new(0)));
-        let service = test_chain_service_with_poi_submitter(
+        let (service, requests) = test_chain_service_with_poi_submitter(
             db,
             chain,
             public_data_plane,
             test_proxy_poi_policy(),
             poi_submitter,
-        )
-        .0;
+        );
+        acknowledge_backfill_removals(requests);
         service.forest_last_tx.send_replace(forest_block);
         service.safe_head_tx.send_replace(safe_head);
         let forest_rx = service.forest_last_tx.subscribe();

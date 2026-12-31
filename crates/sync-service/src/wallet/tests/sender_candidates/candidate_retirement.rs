@@ -22,7 +22,10 @@ async fn sender_candidate_batch_refreshes_validated_txid_coverage_once() {
         })
         .expect("open db"),
     );
-    for persisted in [&candidate, &second_candidate] {
+    let evidence =
+        sender_candidate_for_spent_input(candidate.wallet_id.clone(), &input, source(0x35))
+            .change_evidence();
+    for persisted in [&candidate, &second_candidate, &evidence] {
         db.put_opaque_wallet_private_row(
             &persisted.namespace(),
             WalletPrivateRecordKind::SenderTransactionCandidate,
@@ -119,9 +122,32 @@ async fn sender_candidate_batch_refreshes_validated_txid_coverage_once() {
         PoiRpcClient::new(Url::parse("http://127.0.0.1:1").expect("unused POI endpoint")),
         Arc::new(ChainPoiSubmitterHandle::detached_for_test()),
     );
+    cfg.proof_maintenance = false;
+    check_passive_senders(
+        &db,
+        &cfg,
+        &handle,
+        &public_data_plane,
+        &[list_key],
+        &runtime,
+        BeforeRetirement::Unchanged,
+    )
+    .await;
+    assert!(
+        poi_mock.requests.try_recv().is_err(),
+        "passive check must not refresh missing rows"
+    );
+    assert_eq!(
+        db.list_sender_transaction_candidates(cfg.chain.chain_id, &cfg.cache_key)
+            .expect("candidates retained")
+            .len(),
+        3
+    );
+    cfg.proof_maintenance = true;
     let forest = Arc::new(MerkleForest::new());
     let wallet_utxos = vec![input.clone()];
     let report = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
+        replacement_outputs: BTreeSet::new(),
         output_recovery: OutputPoiRecoveryRequest {
             authority: &authority,
             db: db.as_ref(),
@@ -138,7 +164,7 @@ async fn sender_candidate_batch_refreshes_validated_txid_coverage_once() {
             wallet_utxos: &wallet_utxos,
             force_retry: false,
         },
-        candidates: vec![candidate, second_candidate],
+        candidates: vec![candidate, second_candidate, evidence],
         unshield_attempts: &SenderUnshieldAttempts::default(),
     })
     .await;
@@ -217,7 +243,16 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
             position: input.utxo.position,
             commitment: input.utxo.poi.commitment,
         }],
-        vec![external_output.clone(), owned_output.clone()],
+        vec![
+            external_output.clone(),
+            owned_output.clone(),
+            SenderTransactionCandidateOutput {
+                tree: 3,
+                position: 6,
+                commitment: FixedBytes::from(U256::from(77).to_be_bytes::<32>()),
+                note: None,
+            },
+        ],
     )
     .expect("local-only candidate");
     let owned_change = WalletUtxo {
@@ -232,20 +267,24 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
     };
     let wallet_utxos = vec![input.clone(), owned_change];
     let expected_wallet_utxos = wallet_utxos.clone();
-    db.put_opaque_wallet_private_row(
-        &candidate.namespace(),
-        WalletPrivateRecordKind::SenderTransactionCandidate,
-        &OpaqueWalletPrivateRow {
-            row_id: candidate.row_identity(),
-            payload: candidate.encode().expect("encode candidate"),
-        },
-    )
-    .expect("persist candidate");
+    let persist_candidate = || {
+        db.put_opaque_wallet_private_row(
+            &candidate.namespace(),
+            WalletPrivateRecordKind::SenderTransactionCandidate,
+            &OpaqueWalletPrivateRow {
+                row_id: candidate.row_identity(),
+                payload: candidate.encode().expect("encode candidate"),
+            },
+        )
+        .expect("persist candidate");
+    };
+    persist_candidate();
     let mut pending_owned_context = pending_output_record(
         cfg.chain.chain_id,
         owned_output.commitment,
         active_list_keys[0],
     );
+    pending_owned_context.output_role = PendingOutputPoiRole::Change;
     pending_owned_context.wallet_id = cfg.cache_key.to_string();
     pending_owned_context.output_npk = FixedBytes::from(
         owned_output
@@ -283,7 +322,7 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
     )
     .poi
     .blinded_commitment;
-    // Retirement needs public qualification: one artifact-bounded TXID row without an unshield.
+    // The foreign row has no sender note and must not hide the Valid recipient.
     let txid_transaction = IndexedRailgunTransaction {
         id: "local_retirement".to_string(),
         block_number: U64::from(candidate.source.block_number),
@@ -304,25 +343,22 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
         utxo_tree_out: U64::from(external_output.tree),
         utxo_batch_start_position_out: U64::from(external_output.position),
     };
-    seed_txid_artifact(db.as_ref(), &cfg, vec![txid_transaction]).await;
+    let foreign = IndexedRailgunTransaction {
+        id: "foreign".to_owned(),
+        nullifiers: vec![U256::from(99)],
+        commitments: vec![U256::from(77)],
+        utxo_batch_start_position_out: U64::from(6),
+        ..txid_transaction.clone()
+    };
+    seed_txid_artifact(db.as_ref(), &cfg, vec![txid_transaction, foreign]).await;
 
     let public_data_plane = test_public_data_plane_with_poi_service(&db);
-    for list_key in active_list_keys.iter().copied() {
-        let mut cache = PoiCache::new(PoiCacheIdentity::new(
-            EVM_CHAIN_TYPE,
+    for &list_key in &active_list_keys {
+        let cache = unshield_submission::ready_poi_cache(
             cfg.chain.chain_id,
-            DEFAULT_TXID_VERSION,
             list_key,
-        ));
-        cache
-            .apply_verified_artifact_events(&[poi::artifacts::SnapshotEvent {
-                event_index: 0,
-                blinded_commitment: external_blinded_commitment.0,
-                signature: [0_u8; 64],
-                event_type: PoiEventType::Transact,
-            }])
-            .expect("seed valid local status");
-        cache.accept_current_roots();
+            &[external_blinded_commitment],
+        );
         seed_data_plane_poi_cache(&public_data_plane, cfg.chain.chain_id, list_key, cache).await;
     }
 
@@ -342,41 +378,65 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
     let apply_client = WalletPrivateApplyClient::new(apply_tx);
     let authority =
         WalletPrivateMutationAuthority::new(&handle, 0, &cancel).with_apply_client(&apply_client);
-    let mixed_report = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
-        output_recovery: OutputPoiRecoveryRequest {
-            authority: &authority,
-            db: db.as_ref(),
-            cache_store: db.as_ref(),
-            cfg: &cfg,
-            public_data_plane: &public_data_plane,
-            http_client: None,
-            indexed_artifact_source: None,
-            forest,
-            poi_client: poi_runtime.public_client(),
-            private_poi: &private_poi,
-            poi_runtime: &poi_runtime,
-            active_list_keys: &active_list_keys,
-            wallet_utxos: &wallet_utxos,
-            force_retry: false,
-        },
-        candidates: vec![candidate.clone()],
-        unshield_attempts: &SenderUnshieldAttempts::default(),
-    })
-    .await;
+    let mut recover = async |candidate| {
+        let attempts = SenderUnshieldAttempts::default();
+        let recovery = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
+            replacement_outputs: BTreeSet::new(),
+            output_recovery: OutputPoiRecoveryRequest {
+                authority: &authority,
+                db: db.as_ref(),
+                cache_store: db.as_ref(),
+                cfg: &cfg,
+                public_data_plane: &public_data_plane,
+                http_client: None,
+                indexed_artifact_source: None,
+                forest: Arc::clone(&forest),
+                poi_client: poi_runtime.public_client(),
+                private_poi: &private_poi,
+                poi_runtime: &poi_runtime,
+                active_list_keys: &active_list_keys,
+                wallet_utxos: &wallet_utxos,
+                force_retry: false,
+            },
+            candidates: vec![candidate],
+            unshield_attempts: &attempts,
+        });
 
+        let actor = async {
+            while let Some(request) = apply_rx.recv().await {
+                let result = apply_owned_poi_private_delta_on_actor_with_active_lists(
+                    &handle,
+                    &cancel,
+                    request.reset_generation,
+                    db.as_ref(),
+                    db.as_ref(),
+                    &cfg,
+                    &active_list_keys,
+                    request.delta,
+                )
+                .await;
+                request.reply.send(result).expect("send actor result");
+            }
+        };
+        tokio::select! {
+            report = recovery => report,
+            () = actor => unreachable!("apply channel stays open during recovery"),
+        }
+    };
+    let mixed_report = Box::pin(recover(candidate.clone())).await;
     assert_eq!(mixed_report.covered_by_pending_contexts, 1);
     assert_eq!(mixed_report.materialized, 0);
     assert_eq!(mixed_report.retired_locally_valid, 0);
-    assert!(apply_rx.try_recv().is_err());
-    assert!(
-        db.get_sender_transaction_candidate(
+    let retained = db
+        .get_sender_transaction_candidate(
             cfg.chain.chain_id,
             &cfg.cache_key,
             &candidate.semantic_id(),
         )
         .expect("load covered candidate")
-        .is_some()
-    );
+        .expect("retain sibling notes until change validates");
+    let status = wallet_ppoi_workflow_status_for_test(&db, &cfg, &active_list_keys, 0);
+    assert_eq!(status.outstanding_count(), 0, "only owned change remains");
     assert_eq!(
         remote_status.calls(),
         [] as [(Vec<FixedBytes<32>>, Vec<BlindedCommitmentData>); 0]
@@ -389,52 +449,19 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
     )
     .expect("remove pending owned context");
 
-    let actor_handle = handle.clone();
-    let actor_db = Arc::clone(&db);
-    let actor_cancel = cancel.clone();
-    let actor_cfg = cfg.clone();
-    let actor_active_list_keys = active_list_keys.clone();
-    let actor = async move {
-        let request = apply_rx
-            .recv()
-            .await
-            .expect("local retirement actor request");
-        let result = apply_owned_poi_private_delta_on_actor_with_active_lists(
-            &actor_handle,
-            &actor_cancel,
-            request.reset_generation,
-            actor_db.as_ref(),
-            actor_db.as_ref(),
-            &actor_cfg,
-            &actor_active_list_keys,
-            request.delta,
-        )
-        .await;
-        request.reply.send(result).expect("send actor result");
-    };
-    let unshield_attempts = SenderUnshieldAttempts::default();
-    let recovery = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
-        output_recovery: OutputPoiRecoveryRequest {
-            authority: &authority,
-            db: db.as_ref(),
-            cache_store: db.as_ref(),
-            cfg: &cfg,
-            public_data_plane: &public_data_plane,
-            http_client: None,
-            indexed_artifact_source: None,
-            forest: Arc::new(MerkleForest::new()),
-            poi_client: poi_runtime.public_client(),
-            private_poi: &private_poi,
-            poi_runtime: &poi_runtime,
-            active_list_keys: &active_list_keys,
-            wallet_utxos: &wallet_utxos,
-            force_retry: false,
-        },
-        candidates: vec![candidate.clone()],
-        unshield_attempts: &unshield_attempts,
-    });
-    let (report, ()) = tokio::join!(recovery, actor);
+    for &list_key in &active_list_keys {
+        let cache = unshield_submission::ready_poi_cache(
+            cfg.chain.chain_id,
+            list_key,
+            &[
+                external_blinded_commitment,
+                wallet_utxos[1].utxo.poi.blinded_commitment,
+            ],
+        );
+        seed_data_plane_poi_cache(&public_data_plane, cfg.chain.chain_id, list_key, cache).await;
+    }
 
+    let report = Box::pin(recover(retained)).await;
     assert_eq!(report.retired_locally_valid, 1);
     assert_eq!(report.materialized, 0);
     assert_eq!(report.completed(), 1);
@@ -477,15 +504,36 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
     );
     assert_eq!(remote_submit.calls(), [] as [(FixedBytes<32>, u64, u64); 0]);
 
-    db.put_opaque_wallet_private_row(
-        &candidate.namespace(),
-        WalletPrivateRecordKind::SenderTransactionCandidate,
-        &OpaqueWalletPrivateRow {
-            row_id: candidate.row_identity(),
-            payload: candidate.encode().expect("re-encode candidate"),
-        },
+    persist_candidate();
+    cfg.proof_maintenance = false;
+    check_passive_senders(
+        &db,
+        &cfg,
+        &handle,
+        &public_data_plane,
+        &active_list_keys,
+        &poi_runtime,
+        BeforeRetirement::Unchanged,
     )
-    .expect("restore candidate");
+    .await;
+    assert!(
+        db.get_sender_transaction_candidate(
+            cfg.chain.chain_id,
+            &cfg.cache_key,
+            &candidate.semantic_id()
+        )
+        .expect("load passive candidate")
+        .is_none()
+    );
+    assert_eq!(
+        handle
+            .observation()
+            .ppoi_workflow_status()
+            .validation_revision,
+        0
+    );
+    cfg.proof_maintenance = true;
+    persist_candidate();
     let corpus = public_data_plane
         .ensure_poi_corpus(PublicPoiCorpusKey::wallet_default(cfg.chain.chain_id))
         .await
@@ -513,6 +561,7 @@ async fn locally_valid_sender_candidate_retires_without_public_or_remote_effects
 
     let authority = WalletPrivateMutationAuthority::new(&handle, 0, &cancel);
     let report = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
+        replacement_outputs: BTreeSet::new(),
         output_recovery: OutputPoiRecoveryRequest {
             authority: &authority,
             db: db.as_ref(),
@@ -736,6 +785,7 @@ async fn partial_outer_txid_coverage_refreshes_before_candidate_attention() {
     .await;
     let current_runtime = test_artifact_poi_runtime_with_fallback(current_poi_mock.url);
     let still_partial = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
+        replacement_outputs: BTreeSet::new(),
         output_recovery: OutputPoiRecoveryRequest {
             authority: &authority,
             db: db.as_ref(),
@@ -791,6 +841,7 @@ async fn partial_outer_txid_coverage_refreshes_before_candidate_attention() {
     .await;
     let runtime = test_artifact_poi_runtime_with_fallback(poi_mock.url);
     let report = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
+        replacement_outputs: BTreeSet::new(),
         output_recovery: OutputPoiRecoveryRequest {
             authority: &authority,
             db: db.as_ref(),

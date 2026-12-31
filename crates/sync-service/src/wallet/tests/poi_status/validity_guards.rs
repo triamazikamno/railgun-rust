@@ -97,6 +97,7 @@ async fn private_remote_gateway_cancels_in_flight_effect_on_reset() {
         [0x66; 32],
     ))];
 
+    let submissions = handle.subscribe_ppoi_submissions();
     let statuses = private_poi.pois_per_list(
         || async { Ok::<bool, std::convert::Infallible>(true) },
         DEFAULT_TXID_VERSION,
@@ -110,6 +111,10 @@ async fn private_remote_gateway_cancels_in_flight_effect_on_reset() {
         result = &mut statuses => panic!("private effect finished before transport blocked: {result:?}"),
         started = started_rx => started.expect("private transport started"),
     }
+    assert!(
+        !submissions.has_changed().unwrap(),
+        "a status read never starts a submission"
+    );
 
     assert_eq!(handle.advance_reset_generation().await, Some(1));
     let result = tokio::time::timeout(Duration::from_secs(1), statuses)

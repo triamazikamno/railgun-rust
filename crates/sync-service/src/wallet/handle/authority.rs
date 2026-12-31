@@ -131,7 +131,23 @@ impl<'a> WalletPrivateMutationAuthority<'a> {
     }
 }
 
+/// Early unshield and ordinary jobs can overlap. Each dispatch holds one count
+/// until its transport future completes or is dropped by the authority gate.
+struct ActivePpoiSubmission<'a>(&'a watch::Sender<usize>);
+
+impl Drop for ActivePpoiSubmission<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|active| *active -= 1);
+    }
+}
+
 impl WalletPrivateRemoteAuthority {
+    pub(in crate::wallet) fn begin_ppoi_submission(&self) -> impl Drop + '_ {
+        let active = &self.handle.ppoi_submissions;
+        active.send_modify(|count| *count += 1);
+        ActivePpoiSubmission(active)
+    }
+
     pub(in crate::wallet) fn revalidate(&self) -> Result<(), WalletBackfillRejectReason> {
         self.handle
             .revalidate_durable_commit(&self.cancel, self.reset_generation)

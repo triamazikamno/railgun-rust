@@ -2,15 +2,18 @@
 
 use crate::indexed_artifacts::{ChainScope, ChainType};
 use crate::txid_cache::{
-    TxidPublicCache, TxidPublicCacheError, TxidPublicCacheKey, TxidPublicCacheTransaction,
-    TxidPublicCheckpointCandidate, TxidPublicLatestValidated, TxidPublicProof,
-    artifact_bounded_transactions_for_outer_hash, txid_public_artifact_bounded_proof,
+    TxidPublicCache, TxidPublicCacheEntry, TxidPublicCacheError, TxidPublicCacheKey,
+    TxidPublicCacheTransaction, TxidPublicCheckpointCandidate, TxidPublicLatestValidated,
+    TxidPublicProof, artifact_bounded_transactions_for_outer_hash,
+    artifact_bounded_transactions_matching, txid_public_artifact_bounded_proof,
     txid_public_proof_for_recovered_output, txid_public_proof_for_recovered_output_at_index,
-    validated_transactions_for_outer_hash,
+    validated_transactions_for_outer_hash, validated_transactions_matching,
 };
 use crate::types::IndexedArtifactSourceConfig;
 use alloy::primitives::{FixedBytes, U256};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{ChainPublicDataPlane, EVM_CHAIN_TYPE};
@@ -57,6 +60,31 @@ pub(crate) struct PublicTxidTransaction {
 pub(crate) enum PublicTxidDataAuthority {
     LatestValidated,
     ArtifactBounded { txid_index: u64 },
+}
+
+type TransactionsByHash =
+    HashMap<FixedBytes<32>, (Vec<PublicTxidTransaction>, PublicTxidDataAuthority)>;
+
+fn group_transactions(
+    groups: &mut TransactionsByHash,
+    entries: Vec<TxidPublicCacheEntry>,
+    authority: PublicTxidDataAuthority,
+) {
+    for entry in entries {
+        let (rows, _) = groups
+            .entry(entry.transaction.transaction_hash)
+            .or_insert_with(|| (Vec::new(), authority));
+        rows.push(entry.into());
+    }
+}
+
+impl From<TxidPublicCacheEntry> for PublicTxidTransaction {
+    fn from(entry: TxidPublicCacheEntry) -> Self {
+        Self {
+            txid_index: entry.txid_index,
+            transaction: entry.transaction,
+        }
+    }
 }
 
 impl From<TxidPublicLatestValidated> for PublicTxidLatestValidated {
@@ -147,15 +175,62 @@ impl ChainPublicDataPlane {
             key.as_cache_key(),
             transaction_hash,
         )
-        .map(|entries| {
-            entries
-                .into_iter()
-                .map(|entry| PublicTxidTransaction {
-                    txid_index: entry.txid_index,
-                    transaction: entry.transaction,
-                })
-                .collect()
+        .map(|entries| entries.into_iter().map(Into::into).collect())
+    }
+
+    /// Passive preflight and actor recheck each read every authority at most once
+    /// and keep only complete matches.
+    pub(crate) async fn txid_transactions_for_outer_hashes(
+        &self,
+        key: &PublicTxidCacheKey,
+        hashes: HashSet<FixedBytes<32>>,
+    ) -> TransactionsByHash {
+        if hashes.is_empty() {
+            return TransactionsByHash::new();
+        }
+        let db = Arc::clone(&self.db);
+        let key = key.clone();
+        let cancel = CancellationToken::new();
+        let _stop_on_drop = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let key = key.as_cache_key();
+            let mut groups = TransactionsByHash::new();
+            let validated = validated_transactions_matching(
+                &db,
+                key,
+                |hash| hashes.contains(hash),
+                Some(&cancel),
+            );
+            match validated {
+                Ok(entries) => group_transactions(
+                    &mut groups,
+                    entries,
+                    PublicTxidDataAuthority::LatestValidated,
+                ),
+                Err(TxidPublicCacheError::CacheNotReady { .. }) => {}
+                Err(_) => return groups,
+            }
+            // Only hashes absent from validated coverage may fall back. An
+            // unavailable artifact must not discard the validated matches.
+            if groups.len() == hashes.len() {
+                return groups;
+            }
+            if let Ok((entries, txid_index)) = artifact_bounded_transactions_matching(
+                &db,
+                key,
+                |hash| hashes.contains(hash) && !groups.contains_key(hash),
+                Some(&cancel),
+            ) {
+                group_transactions(
+                    &mut groups,
+                    entries,
+                    PublicTxidDataAuthority::ArtifactBounded { txid_index },
+                );
+            }
+            groups
         })
+        .await
+        .unwrap_or_default()
     }
 
     pub(crate) fn txid_transactions_for_outer_hash_with_authority(
@@ -178,13 +253,7 @@ impl ChainPublicDataPlane {
                         required_index: 0,
                     })?;
                 Ok((
-                    entries
-                        .into_iter()
-                        .map(|entry| PublicTxidTransaction {
-                            txid_index: entry.txid_index,
-                            transaction: entry.transaction,
-                        })
-                        .collect(),
+                    entries.into_iter().map(Into::into).collect(),
                     PublicTxidDataAuthority::ArtifactBounded { txid_index: bound },
                 ))
             }

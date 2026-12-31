@@ -77,6 +77,14 @@ impl SenderCandidateCommit<'_> {
             candidate_deletes: &candidate_deletes,
             ..PoiPrivateRows::default()
         };
+        self.commit_rows(permit, rows)
+    }
+
+    fn commit_rows(
+        self,
+        permit: WalletPrivateMutationPermit<'_>,
+        rows: PoiPrivateRows<'_>,
+    ) -> Result<PoiPrivateApplyOutcome, WalletCacheError> {
         let workflow_status = wallet_ppoi_workflow_status_after_mutations(
             self.cache_store,
             self.cfg,
@@ -230,87 +238,150 @@ fn expected_group_observes_candidate(
     })
 }
 
+pub(super) async fn apply_passive_sender_retirements(
+    turn: PoiApplyTurn<'_>,
+    mut batch: sender_candidate_recovery::PassiveSenderRetirements,
+) -> Result<PoiPrivateApplyOutcome, WalletCacheError> {
+    let Some(_public_commit_guard) = batch.recheck_public_rows().await else {
+        return Ok(PoiPrivateApplyOutcome::Skipped);
+    };
+    let _revision_fence =
+        match hold_expected_poi_corpus_revision(Some(&batch.expected_corpus)).await {
+            Ok(fence) => fence,
+            Err(stale) => return Ok(stale),
+        };
+    let mut deletes = Vec::new();
+    let mut updates = Vec::new();
+    collect_passive_retirements(&turn, &batch, &mut deletes, &mut updates).await?;
+    if deletes.is_empty() && updates.is_empty() {
+        return Ok(PoiPrivateApplyOutcome::Skipped);
+    }
+    SenderCandidateCommit {
+        cache_store: turn.cache_store,
+        cfg: turn.cfg,
+        active_list_keys: turn.active_list_keys,
+        validation_revision: turn.permit.ppoi_workflow_status().validation_revision,
+    }
+    .commit_rows(
+        turn.permit,
+        PoiPrivateRows {
+            candidate_deletes: &deletes,
+            candidate_updates: &updates,
+            ..PoiPrivateRows::default()
+        },
+    )
+}
+
+async fn collect_passive_retirements(
+    turn: &PoiApplyTurn<'_>,
+    batch: &sender_candidate_recovery::PassiveSenderRetirements,
+    deletes: &mut Vec<FixedBytes<32>>,
+    updates: &mut Vec<SenderTransactionCandidate>,
+) -> Result<(), WalletCacheError> {
+    let valid = async |data: &[BlindedCommitmentData]| {
+        corpus_holds_all_valid(
+            &batch.expected_corpus.corpus,
+            turn.cfg.chain.chain_id,
+            turn.active_list_keys,
+            data,
+        )
+        .await
+    };
+    for entry in batch.current_requirements(&turn.snapshot, turn.cfg) {
+        if !retirement_is_current(turn, &batch.active_list_keys, entry.candidate)?
+            || !valid(&entry.required).await?
+        {
+            continue;
+        }
+        if entry.change.is_empty() || valid(&entry.change).await? {
+            deletes.push(entry.candidate.semantic_id());
+        } else {
+            updates.push(entry.candidate.change_evidence());
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn apply_sender_candidate_locally_valid(
     turn: PoiApplyTurn<'_>,
     delta: SenderCandidateLocallyValidDelta,
 ) -> Result<PoiPrivateApplyOutcome, WalletCacheError> {
-    let PoiApplyTurn {
-        permit,
-        snapshot,
-        cache_store,
-        cfg,
-        active_list_keys,
-    } = turn;
     let SenderCandidateLocallyValidDelta {
+        retain_change,
         expected_candidate,
-        corpus,
+        expected_corpus,
+        active_list_keys: expected_lists,
         public_data_fence,
         unshield,
     } = delta;
-    let Ok(replacement) = handed_off_sender_candidate(&expected_candidate, unshield) else {
-        drop(permit);
-        return Ok(PoiPrivateApplyOutcome::Skipped);
-    };
-    if active_list_keys.is_empty()
-        || !locally_retirable_candidate_is_stored(cache_store, cfg, &snapshot, &expected_candidate)?
-    {
-        drop(permit);
+    if !retirement_is_current(&turn, &expected_lists, &expected_candidate)? {
         return Ok(PoiPrivateApplyOutcome::Skipped);
     }
+    let Ok(replacement) = handed_off_sender_candidate(&expected_candidate, unshield) else {
+        return Ok(PoiPrivateApplyOutcome::Skipped);
+    };
 
     // Lock order: wallet permit, public commit guard, then the corpus revision fence,
     // held through the final local read and candidate-only commit.
     let _public_commit_guard = public_data_fence.acquire_commit_guard().await;
     if !public_data_fence.is_current(expected_candidate.source.tx_hash) {
-        drop(permit);
         return Ok(PoiPrivateApplyOutcome::Skipped);
     }
-    let _revision_fence = corpus.revision_read_fence().await;
-    let classification = sender_candidate_recovery::classify_sender_candidate_for_local_retirement(
+    let _revision_fence = match hold_expected_poi_corpus_revision(Some(&expected_corpus)).await {
+        Ok(fence) => fence,
+        Err(stale) => return Ok(stale),
+    };
+    let classification = sender_candidate_recovery::classify_qualified_sender_outputs(
         &expected_candidate,
-        &snapshot,
-        &cfg.scan_keys,
+        &turn.snapshot,
+        &turn.cfg.scan_keys,
     );
     let Some(classification) = classification else {
-        drop(permit);
         return Ok(PoiPrivateApplyOutcome::Skipped);
     };
+    let required = if retain_change {
+        classification.external_outputs
+    } else {
+        classification.required_for_retirement(&public_data_fence)
+    };
     if !corpus_holds_all_valid(
-        &corpus,
-        cfg.chain.chain_id,
-        active_list_keys,
-        &classification.external_outputs,
+        &expected_corpus.corpus,
+        turn.cfg.chain.chain_id,
+        turn.active_list_keys,
+        &required,
     )
     .await?
     {
-        drop(permit);
         return Ok(PoiPrivateApplyOutcome::Skipped);
     }
     SenderCandidateCommit {
-        cache_store,
-        cfg,
-        active_list_keys,
-        validation_revision: permit.ppoi_workflow_status().validation_revision,
+        cache_store: turn.cache_store,
+        cfg: turn.cfg,
+        active_list_keys: turn.active_list_keys,
+        validation_revision: turn.permit.ppoi_workflow_status().validation_revision,
     }
-    .commit(permit, expected_candidate.semantic_id(), replacement)
+    .commit(
+        turn.permit,
+        expected_candidate.semantic_id(),
+        replacement.or_else(|| retain_change.then(|| expected_candidate.change_evidence())),
+    )
 }
 
-/// Whether the candidate belongs to this wallet, still classifies for local retirement against
-/// the snapshot, and is still the stored candidate.
-fn locally_retirable_candidate_is_stored(
-    cache_store: &dyn WalletCacheStore,
-    cfg: &WalletConfig,
-    snapshot: &[WalletUtxo],
+/// Check the wallet, lists and durable candidate again under the actor's mutation permit.
+fn retirement_is_current(
+    turn: &PoiApplyTurn<'_>,
+    expected_lists: &[FixedBytes<32>],
     candidate: &SenderTransactionCandidate,
 ) -> Result<bool, WalletCacheError> {
-    Ok(sender_candidate_is_for_wallet(candidate, cfg)
-        && sender_candidate_recovery::classify_sender_candidate_for_local_retirement(
+    if expected_lists.is_empty() || turn.active_list_keys != expected_lists {
+        return Ok(false);
+    }
+    Ok(sender_candidate_is_for_wallet(candidate, turn.cfg)
+        && sender_candidate_recovery::sender_candidate_matches_wallet_snapshot(
             candidate,
-            snapshot,
-            &cfg.scan_keys,
+            &turn.snapshot,
         )
-        .is_some()
-        && stored_sender_candidate_matches(cache_store, cfg, candidate)?)
+        && stored_sender_candidate_matches(turn.cache_store, turn.cfg, candidate)?)
 }
 
 fn candidate_blinded_commitments(candidate: &SenderTransactionCandidate) -> Vec<FixedBytes<32>> {
@@ -659,7 +730,7 @@ pub(super) async fn apply_sender_candidate_materialization(
         cfg,
         ..
     } = turn;
-    // A kept candidate retains only its handed-off unshield work.
+    // A pending unshield already keeps the sibling notes on disk.
     let Ok(replacement) =
         handed_off_sender_candidate(&delta.expected_candidate, delta.unshield.take())
     else {
@@ -758,6 +829,17 @@ impl SenderMaterialization<'_> {
             drop(permit);
             return Ok(PoiPrivateApplyOutcome::Skipped);
         }
+        let replacement = replacement.or_else(|| {
+            sender_candidate_recovery::change_evidence_after_materialization(
+                &delta.expected_candidate,
+                &self.snapshot,
+                self.cfg,
+                &delta.public_data_fence,
+                &delta.active_list_keys,
+                &valid_by_list,
+                &delta.owned_substitutes,
+            )
+        });
         let (candidate_updates, candidate_deletes) =
             sender_candidate_rows(delta.expected_candidate.semantic_id(), replacement);
         let private_rows = PoiPrivateRows {
@@ -887,29 +969,15 @@ pub(super) async fn apply_sender_candidate_unshield_update(
     turn: PoiApplyTurn<'_>,
     delta: SenderCandidateUnshieldUpdateDelta,
 ) -> Result<PoiPrivateApplyOutcome, WalletCacheError> {
-    let PoiApplyTurn {
-        permit,
-        snapshot,
-        cache_store,
-        cfg,
-        active_list_keys,
-    } = turn;
-    let SenderCandidateUnshieldUpdateDelta {
-        expected_candidate,
-        public_data_fence,
-        replacement,
-    } = delta;
-    if !sender_candidate_is_for_wallet(&expected_candidate, cfg)
-        || !sender_candidate_recovery::sender_candidate_matches_wallet_snapshot(
-            &expected_candidate,
-            &snapshot,
-        )
-    {
-        drop(permit);
-        return Ok(PoiPrivateApplyOutcome::Skipped);
-    }
-    // Only `unshield` may differ; every other field must equal the expected candidate.
-    if replacement.as_ref().is_some_and(|replacement| {
+    let expected_candidate = &delta.expected_candidate;
+    // Only remaining work may change. The original notes must match exactly.
+    if delta.replacement.as_ref().is_some_and(|replacement| {
+        if replacement.change_evidence_only {
+            return !sender_candidate_recovery::candidates_match(
+                &expected_candidate.change_evidence(),
+                replacement,
+            );
+        }
         !expected_candidate
             .clone()
             .with_unshield(replacement.unshield.clone())
@@ -917,86 +985,136 @@ pub(super) async fn apply_sender_candidate_unshield_update(
                 sender_candidate_recovery::candidates_match(&expected, replacement)
             })
     }) {
-        drop(permit);
         return Ok(PoiPrivateApplyOutcome::Skipped);
     }
-    let _public_commit_guard = public_data_fence.acquire_commit_guard().await;
-    if !public_data_fence.is_current(expected_candidate.source.tx_hash)
-        || !stored_sender_candidate_matches(cache_store, cfg, &expected_candidate)?
-    {
-        drop(permit);
-        return Ok(PoiPrivateApplyOutcome::Skipped);
-    }
-    SenderCandidateCommit {
-        cache_store,
-        cfg,
-        active_list_keys,
-        validation_revision: permit.ppoi_workflow_status().validation_revision,
-    }
-    .commit(permit, expected_candidate.semantic_id(), replacement)
+    commit_unshield_update(turn, delta, &[]).await
 }
 
 pub(super) async fn apply_sender_candidate_unshield_validated(
     turn: PoiApplyTurn<'_>,
     delta: SenderCandidateUnshieldValidatedDelta,
 ) -> Result<PoiPrivateApplyOutcome, WalletCacheError> {
-    let PoiApplyTurn {
-        permit,
-        cache_store,
-        cfg,
-        active_list_keys,
-        ..
-    } = turn;
     let SenderCandidateUnshieldValidatedDelta {
+        retain_change,
         expected_candidate,
         validated_txids,
-        corpus,
+        expected_corpus,
+        active_list_keys,
+        public_data_fence,
     } = delta;
     let validated = validated_txids.iter().copied().collect::<BTreeSet<_>>();
     let Some(unshield) = expected_candidate.unshield.as_ref() else {
-        drop(permit);
         return Ok(PoiPrivateApplyOutcome::Skipped);
     };
-    if active_list_keys.is_empty() || !sender_candidate_is_for_wallet(&expected_candidate, cfg) {
-        drop(permit);
-        return Ok(PoiPrivateApplyOutcome::Skipped);
-    }
     if !validated_txids_are_pending(&validated, &validated_txids, unshield) {
-        drop(permit);
-        return Ok(PoiPrivateApplyOutcome::Skipped);
-    }
-    if !stored_sender_candidate_matches(cache_store, cfg, &expected_candidate)? {
-        drop(permit);
-        return Ok(PoiPrivateApplyOutcome::Skipped);
-    }
-    // Hold the corpus revision fence through the fresh status read and the commit.
-    let _revision_fence = corpus.revision_read_fence().await;
-    let datas = validated
-        .iter()
-        .map(|txid| BlindedCommitmentData::unshield(*txid))
-        .collect::<Vec<_>>();
-    if !corpus_holds_all_valid(&corpus, cfg.chain.chain_id, active_list_keys, &datas).await? {
-        drop(permit);
         return Ok(PoiPrivateApplyOutcome::Skipped);
     }
     let Ok(replacement) = sender_candidate_recovery::sender_candidate_after_unshield_validation(
         &expected_candidate,
         unshield,
         &validated,
+        retain_change,
     ) else {
-        drop(permit);
         return Ok(PoiPrivateApplyOutcome::Skipped);
     };
+    commit_unshield_update(
+        turn,
+        SenderCandidateUnshieldUpdateDelta {
+            expected_corpus,
+            active_list_keys,
+            expected_candidate,
+            public_data_fence,
+            replacement,
+        },
+        &validated_txids,
+    )
+    .await
+}
+
+/// Both eligibility changes and validation can remove the last unshield.
+/// Recheck any dependent change under the same guards before deleting its notes.
+async fn commit_unshield_update(
+    turn: PoiApplyTurn<'_>,
+    delta: SenderCandidateUnshieldUpdateDelta,
+    validated: &[FixedBytes<32>],
+) -> Result<PoiPrivateApplyOutcome, WalletCacheError> {
+    let candidate = &delta.expected_candidate;
+    if !retirement_is_current(&turn, &delta.active_list_keys, candidate)? {
+        return Ok(PoiPrivateApplyOutcome::Skipped);
+    }
+    let Some(required) = unshield_update_requirements(&turn, &delta, validated) else {
+        return Ok(PoiPrivateApplyOutcome::Skipped);
+    };
+    let _public_commit_guard = delta.public_data_fence.acquire_commit_guard().await;
+    if !unshield_rows_current(&delta, validated).await {
+        return Ok(PoiPrivateApplyOutcome::Skipped);
+    }
+    let _revision_fence =
+        match hold_expected_poi_corpus_revision(Some(&delta.expected_corpus)).await {
+            Ok(fence) => fence,
+            Err(stale) => return Ok(stale),
+        };
+    if !corpus_holds_all_valid(
+        &delta.expected_corpus.corpus,
+        turn.cfg.chain.chain_id,
+        turn.active_list_keys,
+        &required,
+    )
+    .await?
+    {
+        return Ok(PoiPrivateApplyOutcome::Skipped);
+    }
     SenderCandidateCommit {
-        cache_store,
-        cfg,
-        active_list_keys,
-        validation_revision: permit
+        cache_store: turn.cache_store,
+        cfg: turn.cfg,
+        active_list_keys: turn.active_list_keys,
+        validation_revision: turn
+            .permit
             .ppoi_workflow_status()
             .validation_revision
             .saturating_add(u64::try_from(validated.len()).unwrap_or(u64::MAX)),
     }
-    .commit(permit, expected_candidate.semantic_id(), replacement)
+    .commit(turn.permit, candidate.semantic_id(), delta.replacement)
+}
+
+/// Validation alone uses the stored TXIDs. Recheck public rows for eligibility
+/// changes and when deleting private output evidence, off the actor thread.
+async fn unshield_rows_current(
+    delta: &SenderCandidateUnshieldUpdateDelta,
+    validated: &[FixedBytes<32>],
+) -> bool {
+    let candidate = &delta.expected_candidate;
+    let deleting_outputs = delta.replacement.is_none() && !candidate.outputs.is_empty();
+    if !validated.is_empty() && !deleting_outputs {
+        return true;
+    }
+    let fence = delta.public_data_fence.clone();
+    let hash = candidate.source.tx_hash;
+    tokio::task::spawn_blocking(move || fence.is_current(hash))
+        .await
+        .unwrap_or(false)
+}
+
+fn unshield_update_requirements(
+    turn: &PoiApplyTurn<'_>,
+    delta: &SenderCandidateUnshieldUpdateDelta,
+    validated: &[FixedBytes<32>],
+) -> Option<Vec<BlindedCommitmentData>> {
+    let candidate = &delta.expected_candidate;
+    let mut required = validated
+        .iter()
+        .copied()
+        .map(BlindedCommitmentData::unshield)
+        .collect::<Vec<_>>();
+    if delta.replacement.is_none() && candidate.outputs.iter().any(|output| output.note.is_some()) {
+        let outputs = sender_candidate_recovery::classify_qualified_sender_outputs(
+            candidate,
+            &turn.snapshot,
+            &turn.cfg.scan_keys,
+        )?;
+        required.extend(outputs.required_change(&delta.public_data_fence));
+    }
+    Some(required)
 }
 
 /// Whether the validated TXIDs are distinct, non-empty and all still part of the candidate's

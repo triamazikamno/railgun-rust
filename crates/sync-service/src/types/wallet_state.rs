@@ -353,6 +353,8 @@ impl WalletReadiness {
 /// Privacy-safe aggregate of external sender-created pending-output PPOI work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalletPpoiWorkflowStatus {
+    /// Retained sender work while proof maintenance is paused, outside active counts.
+    pub unchecked: u64,
     pub awaiting_recovery: u64,
     pub awaiting_public_txid_data: u64,
     pub awaiting_poi_data: u64,
@@ -384,6 +386,7 @@ impl WalletPpoiWorkflowStatus {
     #[must_use]
     pub const fn cleared(self) -> Self {
         Self {
+            unchecked: 0,
             awaiting_recovery: 0,
             awaiting_public_txid_data: 0,
             awaiting_poi_data: 0,

@@ -8,6 +8,15 @@ pub(crate) fn validated_transactions_for_outer_hash(
     key: TxidPublicCacheKey<'_>,
     transaction_hash: FixedBytes<32>,
 ) -> Result<Vec<TxidPublicCacheEntry>, TxidPublicCacheError> {
+    validated_transactions_matching(db, key, |hash| *hash == transaction_hash, None)
+}
+
+pub(crate) fn validated_transactions_matching(
+    db: &DbStore,
+    key: TxidPublicCacheKey<'_>,
+    include: impl Fn(&FixedBytes<32>) -> bool,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Vec<TxidPublicCacheEntry>, TxidPublicCacheError> {
     let cache = super::TxidPublicCache::new(db, key);
     let manifest = cache
         .load_manifest()?
@@ -35,59 +44,7 @@ pub(crate) fn validated_transactions_for_outer_hash(
         });
     }
 
-    let mut matches = Vec::new();
-    let mut expected_index = 0_u64;
-    for page_ref in &manifest.pages {
-        if expected_index > latest_validated_txid_index {
-            break;
-        }
-        let page_end = page_ref
-            .start_index
-            .checked_add(page_ref.row_count)
-            .ok_or_else(|| {
-                TxidPublicCacheError::MetadataMismatch(
-                    "validated TXID page range overflows".to_string(),
-                )
-            })?;
-        if page_ref.start_index < expected_index || page_end <= expected_index {
-            return Err(TxidPublicCacheError::MetadataMismatch(format!(
-                "validated TXID page coverage overlaps at index {expected_index}"
-            )));
-        }
-        if page_ref.start_index > expected_index {
-            return Err(TxidPublicCacheError::MissingLeaf {
-                index: expected_index,
-            });
-        }
-
-        let page = page_ref.read(db, manifest.cache_key())?;
-        for row in page.rows {
-            if row.txid_index != expected_index {
-                return if row.txid_index < expected_index {
-                    Err(TxidPublicCacheError::MetadataMismatch(format!(
-                        "validated TXID rows overlap at index {expected_index}"
-                    )))
-                } else {
-                    Err(TxidPublicCacheError::MissingLeaf {
-                        index: expected_index,
-                    })
-                };
-            }
-            let is_latest = row.txid_index == latest_validated_txid_index;
-            if row.transaction.transaction_hash == transaction_hash {
-                matches.push(row.into());
-            }
-            if is_latest {
-                return Ok(matches);
-            }
-            expected_index = expected_index.checked_add(1).ok_or_else(|| {
-                TxidPublicCacheError::MetadataMismatch("txid index overflow".to_string())
-            })?;
-        }
-    }
-    Err(TxidPublicCacheError::MissingLeaf {
-        index: expected_index,
-    })
+    transactions_through(db, &manifest, latest_validated_txid_index, include, cancel)
 }
 
 pub(crate) fn artifact_bounded_transactions_for_outer_hash(
@@ -95,6 +52,16 @@ pub(crate) fn artifact_bounded_transactions_for_outer_hash(
     key: TxidPublicCacheKey<'_>,
     transaction_hash: FixedBytes<32>,
 ) -> Result<Vec<TxidPublicCacheEntry>, TxidPublicCacheError> {
+    artifact_bounded_transactions_matching(db, key, |hash| *hash == transaction_hash, None)
+        .map(|(rows, _)| rows)
+}
+
+pub(crate) fn artifact_bounded_transactions_matching(
+    db: &DbStore,
+    key: TxidPublicCacheKey<'_>,
+    include: impl Fn(&FixedBytes<32>) -> bool,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(Vec<TxidPublicCacheEntry>, u64), TxidPublicCacheError> {
     let cache = super::TxidPublicCache::new(db, key);
     let manifest = cache
         .load_manifest()?
@@ -109,6 +76,19 @@ pub(crate) fn artifact_bounded_transactions_for_outer_hash(
             next_index: 0,
             required_index: 0,
         })?;
+    let rows = transactions_through(db, &manifest, bound, include, cancel)?;
+    Ok((rows, bound))
+}
+
+// A hash can span pages. Even a match on the first page requires complete,
+// contiguous coverage through the chosen authority's bound.
+fn transactions_through(
+    db: &DbStore,
+    manifest: &TxidPublicCacheManifest,
+    bound: u64,
+    include: impl Fn(&FixedBytes<32>) -> bool,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Vec<TxidPublicCacheEntry>, TxidPublicCacheError> {
     let mut matches = Vec::new();
     let mut expected_index = 0_u64;
     for page_ref in &manifest.pages {
@@ -119,13 +99,11 @@ pub(crate) fn artifact_bounded_transactions_for_outer_hash(
             .start_index
             .checked_add(page_ref.row_count)
             .ok_or_else(|| {
-                TxidPublicCacheError::MetadataMismatch(
-                    "artifact-bounded TXID page range overflows".to_string(),
-                )
+                TxidPublicCacheError::MetadataMismatch("TXID page range overflows".to_string())
             })?;
         if page_ref.start_index < expected_index || page_end <= expected_index {
             return Err(TxidPublicCacheError::MetadataMismatch(format!(
-                "artifact-bounded TXID page coverage overlaps at index {expected_index}"
+                "TXID page coverage overlaps at index {expected_index}"
             )));
         }
         if page_ref.start_index > expected_index {
@@ -133,15 +111,16 @@ pub(crate) fn artifact_bounded_transactions_for_outer_hash(
                 index: expected_index,
             });
         }
+
+        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
         let page = page_ref.read(db, manifest.cache_key())?;
         for row in page.rows {
-            if row.txid_index > bound {
-                break;
-            }
             if row.txid_index != expected_index {
                 return if row.txid_index < expected_index {
                     Err(TxidPublicCacheError::MetadataMismatch(format!(
-                        "artifact-bounded TXID rows overlap at index {expected_index}"
+                        "TXID rows overlap at index {expected_index}"
                     )))
                 } else {
                     Err(TxidPublicCacheError::MissingLeaf {
@@ -149,23 +128,21 @@ pub(crate) fn artifact_bounded_transactions_for_outer_hash(
                     })
                 };
             }
-            if row.transaction.transaction_hash == transaction_hash {
+            let is_latest = row.txid_index == bound;
+            if include(&row.transaction.transaction_hash) {
                 matches.push(row.into());
+            }
+            if is_latest {
+                return Ok(matches);
             }
             expected_index = expected_index.checked_add(1).ok_or_else(|| {
                 TxidPublicCacheError::MetadataMismatch("txid index overflow".to_string())
             })?;
-            if expected_index > bound {
-                break;
-            }
         }
     }
-    if expected_index <= bound {
-        return Err(TxidPublicCacheError::MissingLeaf {
-            index: expected_index,
-        });
-    }
-    Ok(matches)
+    Err(TxidPublicCacheError::MissingLeaf {
+        index: expected_index,
+    })
 }
 
 pub(super) fn find_target_row(

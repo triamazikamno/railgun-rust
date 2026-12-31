@@ -298,6 +298,8 @@ pub enum ChainError {
     WalletBackfillRetirementFailed,
     #[error("wallet worker failed during retirement")]
     WalletWorkerRetirementFailed,
+    #[error("wallet retirement task did not report an outcome")]
+    WalletRetirementTaskFailed,
     #[error("wallet replacement task failed")]
     WalletReplacementTaskFailed,
 }
@@ -473,6 +475,28 @@ pub(super) struct WalletRegistration {
     pub(super) sync_to_block: Option<u64>,
 }
 
+/// Protected by the registration gate. An interrupted or failed drain leaves the
+/// service unable to certify retirement, even if its wallet slot is empty.
+#[derive(Default)]
+pub(super) enum WalletRetirement {
+    #[default]
+    Complete,
+    Interrupted,
+    BackfillFailed,
+    WorkerFailed,
+}
+
+impl WalletRetirement {
+    pub(super) const fn result(&self) -> Result<(), ChainError> {
+        match self {
+            Self::Complete => Ok(()),
+            Self::Interrupted => Err(ChainError::WalletRetirementTaskFailed),
+            Self::BackfillFailed => Err(ChainError::WalletBackfillRetirementFailed),
+            Self::WorkerFailed => Err(ChainError::WalletWorkerRetirementFailed),
+        }
+    }
+}
+
 pub struct ChainService {
     pub(super) chain: ChainConfig,
     pub(super) poi_policy: GlobalPoiPolicy,
@@ -483,9 +507,10 @@ pub struct ChainService {
     pub(super) forest_last_tx: watch::Sender<u64>,
     pub(super) live_log_tx: broadcast::Sender<SharedLogBatch>,
     pub(super) backfill_tx: mpsc::Sender<BackfillRequest>,
+    pub(super) backfill_task: StdMutex<Option<JoinHandle<()>>>,
     pub(super) archive_provider: Option<DynProvider>,
     pub(super) wallet: RwLock<Option<WalletRegistration>>,
-    pub(super) wallet_registration_gate: Mutex<()>,
+    pub(super) wallet_registration_gate: Arc<Mutex<WalletRetirement>>,
     pub(super) cancel: CancellationToken,
     pub(super) live_log_task: StdMutex<Option<JoinHandle<()>>>,
     pub(super) poi_submitter: ChainPoiSubmitterHandle,

@@ -87,7 +87,8 @@ async fn indexed_wallet_catch_up_hands_artifact_exhaustion_to_squid_tail() {
         backfill_tx: service_backfill_tx,
         archive_provider: None,
         wallet: RwLock::new(None),
-        wallet_registration_gate: Mutex::new(()),
+        backfill_task: std::sync::Mutex::new(None),
+        wallet_registration_gate: Arc::default(),
         cancel: CancellationToken::new(),
         live_log_task: std::sync::Mutex::new(None),
         poi_submitter: ChainPoiSubmitterHandle::detached_for_test(),
@@ -282,7 +283,8 @@ async fn indexed_wallet_artifact_prepare_scope_rejects_epoch_invalidated_before_
         backfill_tx: service_backfill_tx,
         archive_provider: None,
         wallet: RwLock::new(None),
-        wallet_registration_gate: Mutex::new(()),
+        backfill_task: std::sync::Mutex::new(None),
+        wallet_registration_gate: Arc::default(),
         cancel: CancellationToken::new(),
         live_log_task: std::sync::Mutex::new(None),
         poi_submitter: ChainPoiSubmitterHandle::detached_for_test(),
@@ -442,7 +444,7 @@ async fn wallet_retirement_interrupts_active_rpc_backfill_and_reuses_coordinator
     let (_safe_head_tx, safe_head_rx) = watch::channel(110);
     let loop_cancel = CancellationToken::new();
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_rx,
         Arc::clone(&rpcs),
         None,
@@ -494,7 +496,8 @@ async fn wallet_retirement_interrupts_active_rpc_backfill_and_reuses_coordinator
     tokio::time::timeout(Duration::from_secs(1), unregistering)
         .await
         .expect("wallet retirement completes while RPC is blocked")
-        .expect("wallet retirement task joins");
+        .expect("wallet retirement task joins")
+        .unwrap();
 
     blocked
         .release
@@ -514,7 +517,7 @@ async fn wallet_retirement_interrupts_active_rpc_backfill_and_reuses_coordinator
         .await
         .expect("successor admission after active RPC retirement");
     assert_ne!(successor.actor_id(), registered.actor_id());
-    service.unregister_wallet(&successor).await;
+    service.unregister_wallet(&successor).await.unwrap();
     loop_cancel.cancel();
     drop(service);
     drop(db);
@@ -1059,7 +1062,7 @@ async fn artifact_wallet_catch_up_sends_one_page_tail_to_rpc_without_squid() {
     );
     service.safe_head_tx.send_replace(200);
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_rx,
         rpcs,
         None,
@@ -1115,7 +1118,7 @@ async fn artifact_wallet_catch_up_sends_one_page_tail_to_rpc_without_squid() {
         "no Squid probe for the one-page tail"
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(artifact_source.server);

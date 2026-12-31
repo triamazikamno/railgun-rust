@@ -11,14 +11,20 @@ use super::*;
 
 mod local_retirement;
 mod materialization;
+mod passive;
 mod qualification;
 mod unshield;
 
-pub(super) use local_retirement::classify_sender_candidate_for_local_retirement;
+#[cfg(test)]
+use local_retirement::classify_sender_candidate_for_local_retirement;
 use local_retirement::{
-    SenderCandidateCoverage, locally_valid_sender_candidate, sender_candidate_coverage,
+    SenderCandidateCoverage, SenderOutputStatus, sender_candidate_coverage, sender_output_status,
+};
+pub(super) use local_retirement::{
+    change_evidence_after_materialization, classify_qualified_sender_outputs,
 };
 use materialization::{PreparedSenderCandidateMaterialization, SenderCandidateProver};
+pub(crate) use passive::PassiveSenderRetirements;
 use qualification::{QualifiedSenderCandidate, qualify_sender_candidate_from_public_rows};
 pub(super) use unshield::{
     SenderUnshieldAttempts, SenderUnshieldInputs, process_sender_candidate_unshields,
@@ -31,6 +37,7 @@ use unshield::{
 };
 
 pub(super) struct SenderCandidateRecoveryRequest<'a> {
+    pub(super) replacement_outputs: BTreeSet<FixedBytes<32>>,
     pub(super) output_recovery: OutputPoiRecoveryRequest<'a>,
     pub(super) candidates: Vec<SenderTransactionCandidate>,
     pub(super) unshield_attempts: &'a SenderUnshieldAttempts,
@@ -38,6 +45,8 @@ pub(super) struct SenderCandidateRecoveryRequest<'a> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SenderCandidateRecoveryReport {
+    /// Pending outputs with obsolete proofs that can reuse retained change notes.
+    pub(super) replacement_outputs: BTreeSet<FixedBytes<32>>,
     pub(super) materialized: usize,
     pub(super) retired_locally_valid: usize,
     pub(super) awaiting_public_txid_data: u64,
@@ -179,6 +188,7 @@ pub(super) async fn materialize_sender_transaction_candidates(
     request: SenderCandidateRecoveryRequest<'_>,
 ) -> SenderCandidateRecoveryReport {
     let SenderCandidateRecoveryRequest {
+        replacement_outputs,
         output_recovery,
         candidates,
         unshield_attempts,
@@ -229,7 +239,8 @@ pub(super) async fn materialize_sender_transaction_candidates(
         wallet_nullifier_index: &wallet_nullifier_index,
     };
     for candidate in candidates {
-        scan.recover(candidate).await;
+        let output_count = sender_candidate_output_count(&candidate, &replacement_outputs);
+        scan.recover(candidate, output_count).await;
     }
     scan.finish()
 }
@@ -340,7 +351,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
     }
 
     /// Qualify one candidate and run the recovery path its state selects.
-    async fn recover(&mut self, candidate: SenderTransactionCandidate) {
+    async fn recover(&mut self, candidate: SenderTransactionCandidate, output_count: u64) {
         // Outputs already belong to pending-output maintenance; only unshield work remains.
         let handed_off = candidate
             .unshield
@@ -349,7 +360,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
         let pending_count = if handed_off {
             u64::try_from(sender_candidate_unshield_txids(&candidate).len()).unwrap_or(u64::MAX)
         } else {
-            sender_candidate_output_count(&candidate)
+            output_count
         };
         let coverage = if handed_off {
             None
@@ -363,7 +374,12 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
             return;
         };
         let work = self
-            .qualified_recovery(&candidate, &proof_source_resolution, &qualified)
+            .qualified_recovery(
+                &candidate,
+                &proof_source_resolution,
+                &qualified,
+                output_count,
+            )
             .await;
         if handed_off {
             self.process_unshields(work.into_unshield_inputs(candidate, BTreeMap::new()))
@@ -386,7 +402,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
             return;
         };
         let work = self
-            .qualified_recovery(&candidate, &proof_source_resolution, &qualified)
+            .qualified_recovery(&candidate, &proof_source_resolution, &qualified, 1)
             .await;
         submit_early_sender_candidate_unshields(
             self.request,
@@ -460,19 +476,27 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
         candidate: &SenderTransactionCandidate,
         proof_source_resolution: &'w OutputPoiProofSourceResolution,
         qualified: &'w QualifiedSenderCandidate,
+        output_count: u64,
     ) -> QualifiedSenderRecovery<'w>
     where
         'r: 'w,
     {
         let request = self.request;
         let wallet_nullifiers = self.wallet_nullifiers();
-        let corpus_blocked = corpus_shield_blocked_unshield_inputs(
-            request,
-            proof_source_resolution,
-            &qualified.qualified,
-            wallet_nullifiers,
-        )
-        .await;
+        let corpus_blocked = match proof_source_resolution {
+            OutputPoiProofSourceResolution::Local { corpus, .. } => {
+                corpus_shield_blocked_unshield_inputs(
+                    corpus,
+                    request.cfg.chain.chain_id,
+                    request.active_list_keys,
+                    &qualified.qualified,
+                    wallet_nullifiers,
+                )
+                .await
+                .unwrap_or_default()
+            }
+            OutputPoiProofSourceResolution::Unavailable => BTreeSet::new(),
+        };
         let eligible = eligible_sender_unshield_txids(
             &qualified.qualified,
             wallet_nullifiers,
@@ -485,7 +509,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
             unresolved_sender_unshield_txids(&eligible, &stored_unshields, valid.as_ref());
         QualifiedSenderRecovery {
             candidate_id: candidate.semantic_id(),
-            output_count: sender_candidate_output_count(candidate),
+            output_count,
             qualified: &qualified.qualified,
             public_data_fence: &qualified.public_data_fence,
             data_epoch: qualified.data_epoch,
@@ -506,23 +530,34 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
         coverage: Option<SenderCandidateCoverage>,
         work: QualifiedSenderRecovery<'_>,
     ) {
+        let status = sender_output_status(
+            self.request,
+            &candidate,
+            work.proof_source_resolution,
+            work.public_data_fence,
+        )
+        .await;
         if let Some(coverage) = coverage {
             record_covered_sender_candidate(&mut self.report, self.request.cfg, coverage);
-            if !work.eligible.is_empty() || !work.stored_unshields.is_empty() {
-                self.process_unshields(work.into_unshield_inputs(candidate, BTreeMap::new()))
+        }
+        match status.for_recovery(&candidate, coverage) {
+            SenderOutputStatus::RetainCandidate => {
+                // Keep the notes for owned recovery without delaying independent unshields.
+                if !work.eligible.is_empty() || !work.stored_unshields.is_empty() {
+                    self.process_unshields(work.into_unshield_inputs(candidate, BTreeMap::new()))
+                        .await;
+                }
+            }
+            SenderOutputStatus::Valid { retain_change } => {
+                self.retire_locally_valid(candidate, work, retain_change)
                     .await;
             }
-        } else if let Some(corpus) = locally_valid_sender_candidate(self.request, &candidate).await
-        {
-            self.retire_locally_valid(candidate, corpus, work).await;
-        } else if work
-            .qualified
-            .iter()
-            .all(|transaction| transaction.outputs.is_empty())
-        {
-            self.update_unshield_only(candidate, work).await;
-        } else {
-            self.materialize(candidate, work).await;
+            SenderOutputStatus::NeedsRecovery
+                if work.qualified.iter().all(|tx| tx.outputs.is_empty()) =>
+            {
+                self.update_unshield_only(candidate, work).await;
+            }
+            SenderOutputStatus::NeedsRecovery => self.materialize(candidate, work).await,
         }
     }
 
@@ -531,8 +566,8 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
     async fn retire_locally_valid(
         &mut self,
         candidate: SenderTransactionCandidate,
-        corpus: PublicPoiCorpusHandle,
         work: QualifiedSenderRecovery<'_>,
+        retain_change: bool,
     ) {
         // Retiring needs proof that no eligible unshield is unresolved.
         if !work.eligible.is_empty() && work.valid.is_none() {
@@ -547,11 +582,18 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
                 .saturating_add(work.output_count);
             return;
         };
+        let replacement =
+            replacement.or_else(|| retain_change.then(|| candidate.change_evidence()));
+        let Some(expected_corpus) = work.proof_source_resolution.expected_corpus_revision() else {
+            return;
+        };
         let apply_result = self
             .apply_delta(OwnedPoiPrivateDelta::SenderCandidateLocallyValid(
                 SenderCandidateLocallyValidDelta {
+                    retain_change,
+                    expected_corpus,
+                    active_list_keys: self.request.active_list_keys.to_vec(),
                     expected_candidate: candidate,
-                    corpus,
                     public_data_fence: work.public_data_fence.clone(),
                     unshield: replacement
                         .as_ref()
@@ -602,9 +644,14 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
                 .saturating_add(work.output_count);
             return;
         };
+        let Some(expected_corpus) = work.proof_source_resolution.expected_corpus_revision() else {
+            return;
+        };
         let apply_result = self
             .apply_delta(OwnedPoiPrivateDelta::SenderCandidateUnshieldUpdate(
                 SenderCandidateUnshieldUpdateDelta {
+                    expected_corpus,
+                    active_list_keys: self.request.active_list_keys.to_vec(),
                     expected_candidate: candidate,
                     public_data_fence: work.public_data_fence.clone(),
                     replacement: replacement.clone(),
@@ -651,6 +698,7 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
             replacement_group,
             external_valid_substitutes,
             unshield_proofs,
+            ..
         } = prepared;
         let satisfied_pending_contexts = replacement_group
             .iter()
@@ -739,7 +787,12 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
             .prepare_materialization(work.qualified, &work.unresolved)
             .await
         {
-            Ok(Some(prepared)) => Some((replacement, prepared)),
+            Ok(Some(prepared)) => {
+                let replacement = replacement.or_else(|| {
+                    prepared.change_evidence(request, candidate, work.public_data_fence)
+                });
+                Some((replacement, prepared))
+            }
             Ok(None) => None,
             Err(failure) => {
                 warn!(
@@ -852,8 +905,22 @@ impl<'r, 'a> SenderCandidateScan<'r, 'a> {
     }
 }
 
-/// The candidate's output count for report counters, at least one.
-fn sender_candidate_output_count(candidate: &SenderTransactionCandidate) -> u64 {
+/// Retained notes contribute no outgoing work of their own. Count only
+/// contexts that replay identified as needing a replacement proof.
+fn sender_candidate_output_count(
+    candidate: &SenderTransactionCandidate,
+    replacement_outputs: &BTreeSet<FixedBytes<32>>,
+) -> u64 {
+    if candidate.change_evidence_only {
+        return u64::try_from(
+            candidate
+                .outputs
+                .iter()
+                .filter(|output| replacement_outputs.contains(&output.commitment))
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
+    }
     u64::try_from(candidate.outputs.len())
         .unwrap_or(u64::MAX)
         .max(1)

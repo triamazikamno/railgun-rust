@@ -2,9 +2,7 @@ use super::local_retirement::{
     pending_context_covers_sender_output, sender_candidate_coverage_from_routes,
 };
 use super::materialization::generate_sender_candidate_post_transaction_pois_with_timeout;
-use super::qualification::{
-    SenderRowQualification, qualify_sender_candidate, qualify_sender_row_inputs,
-};
+use super::qualification::{SenderInputs, qualify_sender_candidate};
 use super::unshield::sender_unshield_railgun_txid;
 use super::*;
 use crate::sender_candidate::SenderTransactionCandidateOutput;
@@ -97,22 +95,29 @@ fn fixture() -> (
 #[test]
 fn exact_foreign_and_mixed_rows_qualify_fail_closed() {
     let (keys, candidate, input, row) = fixture();
+    let mut inputs = SenderInputs::new(std::slice::from_ref(&input), keys.nullifying_key);
     assert_eq!(
-        qualify_sender_row_inputs(&candidate, std::slice::from_ref(&input), &keys, &row),
-        Ok(SenderRowQualification::WalletAuthored)
+        inputs.resolve(&candidate, &row).unwrap(),
+        candidate.wallet_spends
     );
 
     let mut foreign = row.clone();
     foreign.transaction.nullifiers = vec![U256::from(999)];
-    assert_eq!(
-        qualify_sender_row_inputs(&candidate, std::slice::from_ref(&input), &keys, &foreign),
-        Ok(SenderRowQualification::Foreign)
-    );
+    assert_eq!(inputs.resolve(&candidate, &foreign), Ok(Vec::new()));
 
     let mut mixed = row.clone();
     mixed.transaction.nullifiers.push(U256::from(999));
+    assert!(inputs.resolve(&candidate, &mixed).is_err());
+
+    let mut unspent = input.clone();
+    unspent.spent = None;
+    let mut invalid = SenderInputs::new(std::slice::from_ref(&unspent), keys.nullifying_key);
+    assert!(invalid.resolve(&candidate, &row).is_err());
+    let ambiguous = [unspent, input.clone()];
     assert!(
-        qualify_sender_row_inputs(&candidate, std::slice::from_ref(&input), &keys, &mixed).is_err()
+        SenderInputs::new(&ambiguous, keys.nullifying_key)
+            .resolve(&candidate, &row)
+            .is_err()
     );
 
     let mut duplicate = row;
@@ -120,7 +125,7 @@ fn exact_foreign_and_mixed_rows_qualify_fail_closed() {
         .transaction
         .nullifiers
         .push(duplicate.transaction.nullifiers[0]);
-    assert!(qualify_sender_row_inputs(&candidate, &[input], &keys, &duplicate).is_err());
+    assert!(inputs.resolve(&candidate, &duplicate).is_err());
 }
 
 #[test]
@@ -570,7 +575,7 @@ fn mixed_sender_candidate_coverage_uses_local_and_pending_routes_without_retirin
         candidate.outputs[2].commitment,
     ]);
     let coverage =
-        sender_candidate_coverage_from_routes(&candidate, &local, &fresh_pending_contexts)
+        sender_candidate_coverage_from_routes(&candidate.outputs, &local, &fresh_pending_contexts)
             .expect("mixed coverage should short-circuit");
     assert_eq!(coverage.local_valid, 1);
     assert_eq!(coverage.pending_contexts, 2);
@@ -581,11 +586,12 @@ fn mixed_sender_candidate_coverage_uses_local_and_pending_routes_without_retirin
         .map(|output| output.commitment)
         .collect();
     assert!(
-        sender_candidate_coverage_from_routes(&candidate, &all_local, &BTreeSet::new()).is_none()
+        sender_candidate_coverage_from_routes(&candidate.outputs, &all_local, &BTreeSet::new())
+            .is_none()
     );
 
     let missing = BTreeSet::from([candidate.outputs[1].commitment]);
-    assert!(sender_candidate_coverage_from_routes(&candidate, &local, &missing).is_none());
+    assert!(sender_candidate_coverage_from_routes(&candidate.outputs, &local, &missing).is_none());
 }
 
 #[tokio::test]

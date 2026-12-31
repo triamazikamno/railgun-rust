@@ -25,6 +25,14 @@ impl TxidPublicCachePageRef {
         db: &DbStore,
         key: TxidPublicCacheKey<'_>,
     ) -> Result<TxidPublicCachePage, TxidPublicCacheError> {
+        #[cfg(test)]
+        if let Some(reads) = super::TRACKED_PAGE_READS
+            .lock()
+            .expect("page counters")
+            .get_mut(db.root_dir())
+        {
+            *reads += 1;
+        }
         let bytes = fs::read(db.resolve_path(&self.relative_path))?;
         let page: TxidPublicCachePage = rmp_serde::from_slice(&bytes)?;
         if page.format_version != TXID_CACHE_FORMAT_VERSION

@@ -3,7 +3,7 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ use ark_relations::gr1cs::SynthesisError;
 use ark_std::rand::thread_rng;
 use num_bigint::BigInt;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 use wasmer::Store;
 
@@ -31,6 +31,8 @@ use broadcaster_core::crypto::ark_utils::prime_field_to_u256;
 use broadcaster_core::transact::{MERKLE_ZERO_VALUE, SnarkJsProof};
 use broadcaster_core::tree::TREE_DEPTH;
 use local_db::{DbConfig, DbStore};
+
+mod poi_job;
 
 #[derive(Debug, Error)]
 pub enum ProverError {
@@ -367,18 +369,24 @@ const DEFAULT_PROVER_WORKERS: usize = 2;
 enum ProverJob {
     Railgun {
         enqueued_at: Instant,
-        public_inputs: PublicInputs,
-        private_inputs: PrivateInputs,
+        inputs: Box<(PublicInputs, PrivateInputs)>,
         signature: [U256; 3],
         verify_proof: bool,
         response: oneshot::Sender<Result<SnarkProof, ProverError>>,
     },
-    Poi {
-        enqueued_at: Instant,
-        inputs: PoiProofInputs,
-        verify_proof: bool,
-        response: oneshot::Sender<Result<PoiProofResult, ProverError>>,
-    },
+    Poi(PoiJob),
+}
+
+struct PoiJob {
+    enqueued_at: Instant,
+    request: Weak<PoiRequest>,
+    response: oneshot::Sender<Result<PoiProofResult, ProverError>>,
+}
+
+struct PoiRequest {
+    inputs: PoiProofInputs,
+    verify_proof: bool,
+    _scope: Option<watch::Receiver<()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +399,7 @@ pub struct PoiProofResult {
 pub struct ProverService {
     senders: Arc<Vec<mpsc::Sender<ProverJob>>>,
     next_worker: Arc<AtomicUsize>,
+    poi_scope: Option<watch::Receiver<()>>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -553,7 +562,7 @@ impl ProverService {
         cache_key: Option<&Arc<WasmModuleCacheKey>>,
     ) -> Self {
         let worker_count = default_prover_worker_count();
-        let cache_lock = Arc::new(Mutex::new(()));
+        let locks = Arc::new(ProverLocks::default());
         let mut senders = Vec::with_capacity(worker_count);
         for worker_index in 0..worker_count {
             let (sender, receiver): (mpsc::Sender<ProverJob>, mpsc::Receiver<ProverJob>) =
@@ -564,14 +573,26 @@ impl ProverService {
                 db_store.cloned(),
                 cache_key.cloned(),
                 receiver,
-                Arc::clone(&cache_lock),
+                Arc::clone(&locks),
             );
             senders.push(sender);
         }
         Self {
             senders: Arc::new(senders),
             next_worker: Arc::new(AtomicUsize::new(0)),
+            poi_scope: None,
         }
+    }
+
+    /// Returns a handle sharing this pool and a future for its POI work to drain.
+    /// Drop the scoped handle and all its clones before awaiting the future.
+    /// Abandoning a queued request revokes it immediately. Once claimed, it
+    /// retains the scope until acquisition stops or any blocking work finishes.
+    pub fn scoped_poi_prover(&self) -> (Self, impl Future<Output = ()> + use<>) {
+        let (drain, scope) = watch::channel(());
+        let mut prover = self.clone();
+        prover.poi_scope = Some(scope);
+        (prover, async move { drain.closed().await })
     }
 
     pub async fn prove_unshield(
@@ -584,8 +605,7 @@ impl ProverService {
         let (response, receiver) = oneshot::channel();
         let job = ProverJob::Railgun {
             enqueued_at: Instant::now(),
-            public_inputs: public_inputs.clone(),
-            private_inputs: private_inputs.clone(),
+            inputs: Box::new((public_inputs.clone(), private_inputs.clone())),
             signature: *signature,
             verify_proof,
             response,
@@ -610,14 +630,20 @@ impl ProverService {
         verify_proof: bool,
     ) -> Result<PoiProofResult, ProverError> {
         let (response, receiver) = oneshot::channel();
-        let job = ProverJob::Poi {
-            enqueued_at: Instant::now(),
+        let request = Arc::new(PoiRequest {
             inputs: inputs.clone(),
             verify_proof,
+            _scope: self.poi_scope.clone(),
+        });
+        self.send_job(ProverJob::Poi(PoiJob {
+            enqueued_at: Instant::now(),
+            request: Arc::downgrade(&request),
             response,
-        };
-        self.send_job(job).await?;
-        receiver.await.map_err(|_| ProverError::WorkerDropped)?
+        }))
+        .await?;
+        let result = receiver.await.map_err(|_| ProverError::WorkerDropped)?;
+        drop(request);
+        result
     }
 
     async fn send_job(&self, job: ProverJob) -> Result<(), ProverError> {
@@ -633,30 +659,38 @@ fn default_prover_worker_count() -> usize {
     thread::available_parallelism().map_or(1, |count| count.get().clamp(1, DEFAULT_PROVER_WORKERS))
 }
 
+// Never hold the parsed key/module cache lock during a gateway request.
+#[derive(Default)]
+struct ProverLocks {
+    downloads: Mutex<()>,
+    cache: Mutex<()>,
+}
+
 fn spawn_prover_worker(
     worker_index: usize,
     source: ArtifactSource,
     db_store: Option<Arc<DbStore>>,
     cache_key: Option<Arc<WasmModuleCacheKey>>,
     mut receiver: mpsc::Receiver<ProverJob>,
-    cache_lock: Arc<Mutex<()>>,
+    locks: Arc<ProverLocks>,
 ) {
     thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("prover runtime");
+        // Drive connection cleanup even when no further proof arrives.
         // TODO: cache artifacts in memory to avoid repeated disk reads.
-        while let Some(job) = receiver.blocking_recv() {
+        while let Some(job) = runtime.block_on(receiver.recv()) {
             match job {
                 ProverJob::Railgun {
                     enqueued_at,
-                    public_inputs,
-                    private_inputs,
+                    inputs,
                     signature,
                     verify_proof,
                     response,
                 } => {
+                    let (public_inputs, private_inputs) = *inputs;
                     let queue_wait_elapsed_ms = enqueued_at.elapsed().as_millis();
                     debug!(
                         worker_index,
@@ -666,7 +700,7 @@ fn spawn_prover_worker(
                         "started railgun prover job"
                     );
                     let result = catch_worker_panic(|| {
-                        let paths = with_cache_lock(&cache_lock, || {
+                        let paths = with_cache_lock(&locks.downloads, || {
                             runtime
                                 .block_on(source.ensure_artifacts(
                                     public_inputs.nullifiers.len(),
@@ -684,7 +718,7 @@ fn spawn_prover_worker(
                             &ProverBlockingContext {
                                 db_store: db_store.as_deref(),
                                 cache_key: cache_key.as_deref(),
-                                cache_lock: &cache_lock,
+                                cache_lock: &locks.cache,
                                 queue_wait_elapsed_ms,
                             },
                         )
@@ -702,54 +736,34 @@ fn spawn_prover_worker(
                         debug!(worker_index, "failed to send prover response");
                     }
                 }
-                ProverJob::Poi {
-                    enqueued_at,
-                    inputs,
-                    verify_proof,
-                    response,
-                } => {
-                    let queue_wait_elapsed_ms = enqueued_at.elapsed().as_millis();
-                    let (max_inputs, max_outputs) = poi_circuit_size(&inputs);
-                    debug!(
-                        worker_index,
+                ProverJob::Poi(mut job) => {
+                    let queue_wait_elapsed_ms = job.enqueued_at.elapsed().as_millis();
+                    let context = ProverBlockingContext {
+                        db_store: db_store.as_deref(),
+                        cache_key: cache_key.as_deref(),
+                        cache_lock: &locks.cache,
                         queue_wait_elapsed_ms,
-                        max_inputs,
-                        max_outputs,
-                        nullifiers = inputs.nullifiers.len(),
-                        commitments_out = inputs.commitments_out.len(),
-                        "started POI prover job"
-                    );
+                    };
                     let result = catch_worker_panic(|| {
-                        let paths = with_cache_lock(&cache_lock, || {
-                            runtime
-                                .block_on(source.ensure_poi_artifacts(max_inputs, max_outputs))
-                                .map_err(ProverError::Artifact)
-                        })?;
-                        prove_poi_blocking(
+                        job.prove_if_requested(
+                            &runtime,
                             &source,
-                            &paths,
-                            &inputs,
-                            verify_proof,
-                            &ProverBlockingContext {
-                                db_store: db_store.as_deref(),
-                                cache_key: cache_key.as_deref(),
-                                cache_lock: &cache_lock,
-                                queue_wait_elapsed_ms,
-                            },
+                            &context,
+                            &locks.downloads,
+                            worker_index,
                         )
                     });
+                    let Some(result) = result.transpose() else {
+                        continue;
+                    };
                     if let Err(ProverError::WorkerPanic(message)) = &result {
                         warn!(
                             worker_index,
                             panic = %message,
-                            max_inputs,
-                            max_outputs,
-                            nullifiers = inputs.nullifiers.len(),
-                            commitments_out = inputs.commitments_out.len(),
                             "POI prover worker caught panic"
                         );
                     }
-                    if response.send(result).is_err() {
+                    if job.response.send(result).is_err() {
                         debug!(worker_index, "failed to send POI prover response");
                     }
                 }
@@ -1362,6 +1376,68 @@ mod tests {
             poi_in_merkle_proof_indices: vec![uint!(17_U256)],
             poi_in_merkle_proof_path_elements: vec![vec![uint!(18_U256); 16]],
         }
+    }
+
+    #[tokio::test]
+    async fn abandoned_poi_requests_drain_while_gateway_is_stalled() {
+        use std::sync::Arc;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", gateway.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let cache = std::env::temp_dir().join(format!("unused-poi-{}", std::process::id()));
+        let source = ArtifactSource::new(vec![url], cache)
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let pool = super::ProverService {
+            senders: Arc::new(vec![sender]),
+            next_worker: Arc::default(),
+            poi_scope: None,
+        };
+        super::spawn_prover_worker(0, source, None, None, receiver, Arc::default());
+
+        let inputs = sample_poi_inputs();
+        let (running, running_drain) = pool.scoped_poi_prover();
+        let (queued, queued_drain) = pool.scoped_poi_prover();
+        let (unrelated, _drain) = pool.scoped_poi_prover();
+        let mut first = Box::pin(running.prove_poi(&inputs, true));
+        let mut second = Box::pin(queued.prove_poi(&inputs, true));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let (mut connection, _) = timeout(Duration::from_secs(5), gateway.accept())
+            .await
+            .expect("first job started downloading")
+            .unwrap();
+        timeout(Duration::from_secs(5), connection.read_u8())
+            .await
+            .expect("first request reached the gateway")
+            .unwrap();
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(second);
+        drop(queued);
+        timeout(Duration::from_secs(2), queued_drain)
+            .await
+            .expect("queued cancellation must not wait behind another wallet");
+
+        drop(first);
+        drop(running);
+        timeout(Duration::from_secs(2), running_drain)
+            .await
+            .expect("abandoned download must stop before the gateway responds");
+        timeout(
+            Duration::from_secs(2),
+            connection.read_to_end(&mut Vec::new()),
+        )
+        .await
+        .expect("gateway sees cancellation")
+        .unwrap();
+        drop(unrelated);
     }
 
     #[test]

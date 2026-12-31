@@ -77,7 +77,7 @@ enum BackfillStep {
 }
 
 pub(in crate::chain) fn spawn_backfill_loop(
-    service: Arc<ChainService>,
+    service: &Arc<ChainService>,
     backfill_rx: mpsc::Receiver<BackfillRequest>,
     rpcs: Arc<QueryRpcPool>,
     archive_provider: Option<DynProvider>,
@@ -86,7 +86,7 @@ pub(in crate::chain) fn spawn_backfill_loop(
 ) {
     let chain_id = service.chain.deployment.chain_id;
     let backfill_loop = BackfillLoop {
-        service,
+        service: Arc::clone(service),
         backfill_rx,
         rpcs,
         archive_provider,
@@ -94,11 +94,15 @@ pub(in crate::chain) fn spawn_backfill_loop(
         cancel,
         cursor: None,
     };
-    tokio::spawn(
+    let mut task = service
+        .backfill_task
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *task = Some(tokio::spawn(
         backfill_loop
             .run()
             .instrument(tracing::error_span!("sync_backfill", chain_id)),
-    );
+    ));
 }
 
 impl BackfillLoop {
@@ -826,10 +830,12 @@ async fn retire_backfill_loop_state(
     cursor: &mut Option<WalletBackfillSlot>,
     backfill_rx: &mut mpsc::Receiver<BackfillRequest>,
 ) {
+    // Reject new requests and settle every request admitted before shutdown.
+    backfill_rx.close();
     if let Some(slot) = cursor.take() {
         slot.cursor.driver.retire(&slot.cache_key).await;
     }
-    while let Ok(request) = backfill_rx.try_recv() {
+    while let Some(request) = backfill_rx.recv().await {
         match request {
             BackfillRequest::Add {
                 driver, cache_key, ..

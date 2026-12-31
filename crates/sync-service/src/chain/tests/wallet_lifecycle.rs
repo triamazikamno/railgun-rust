@@ -112,7 +112,8 @@ async fn restored_replay_is_published_before_startup_planner_can_supersede_it() 
     tokio::time::timeout(Duration::from_secs(1), unregistering)
         .await
         .expect("wallet unregister completes")
-        .expect("wallet unregister task joins");
+        .expect("wallet unregister task joins")
+        .unwrap();
     service.cancel.cancel();
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -147,7 +148,7 @@ async fn zero_head_backfill_loop_retires_and_replaces_target_zero_wallets() {
         test_proxy_poi_policy(),
     );
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_rx,
         service.chain.rpcs.clone(),
         None,
@@ -174,7 +175,8 @@ async fn zero_head_backfill_loop_retires_and_replaces_target_zero_wallets() {
 
     tokio::time::timeout(Duration::from_secs(1), service.unregister_wallet(&old))
         .await
-        .expect("unregister completes while safe head remains zero");
+        .expect("unregister completes while safe head remains zero")
+        .unwrap();
     assert!(service.wallet.read().await.is_none());
 
     let middle =
@@ -212,13 +214,20 @@ async fn zero_head_backfill_loop_retires_and_replaces_target_zero_wallets() {
             .is_some_and(|handle| handle.same_actor_as(&successor))
     );
 
+    // The real backfill loop can finish before removal reaches its mailbox.
+    let gate = service.wallet_registration_gate.lock().await;
+    service.begin_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), service.backfill_tx.closed())
+        .await
+        .expect("backfill mailbox closes");
+    drop(gate);
     tokio::time::timeout(
         Duration::from_secs(1),
         service.unregister_wallet(&successor),
     )
     .await
-    .expect("successor unregister completes");
-    service.cancel.cancel();
+    .expect("successor unregister completes")
+    .expect("clean shutdown already retired the backfill");
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }
@@ -307,7 +316,8 @@ async fn concurrent_register_wallet_returns_single_actor_handle() {
         backfill_tx,
         archive_provider: None,
         wallet: RwLock::new(None),
-        wallet_registration_gate: Mutex::new(()),
+        backfill_task: std::sync::Mutex::new(None),
+        wallet_registration_gate: Arc::default(),
         cancel: CancellationToken::new(),
         live_log_task: std::sync::Mutex::new(None),
         poi_submitter: ChainPoiSubmitterHandle::detached_for_test(),
@@ -348,7 +358,8 @@ async fn concurrent_register_wallet_returns_single_actor_handle() {
     let held_authority = first.hold_actor_authority_for_test().await;
     tokio::time::timeout(Duration::from_secs(1), service.unregister_wallet(&first))
         .await
-        .expect("unregister awaits the wallet worker without authority-lock contention");
+        .expect("unregister awaits the wallet worker without authority-lock contention")
+        .unwrap();
     assert_eq!(
         retained_observation.borrow().readiness(),
         &WalletReadiness::Shutdown
@@ -385,7 +396,7 @@ async fn concurrent_register_wallet_returns_single_actor_handle() {
     ));
     assert_eq!(distinct_conflicts, 1);
     let distinct_handle = distinct_a.or(distinct_b).expect("one distinct wallet wins");
-    service.unregister_wallet(&distinct_handle).await;
+    service.unregister_wallet(&distinct_handle).await.unwrap();
     service.cancel.cancel();
     drop(service);
     backfill_task
@@ -472,7 +483,10 @@ async fn unexpected_terminal_wallet_is_reaped_and_concurrent_retry_replaces_once
         async move { service.unregister_wallet(&displaced).await }
     });
     acknowledge_next_wallet_removal(&mut backfill_rx).await;
-    unregistering.await.expect("wallet B unregister task joins");
+    unregistering
+        .await
+        .expect("wallet B unregister task joins")
+        .unwrap();
 
     let (first, second) = tokio::join!(
         service.register_wallet(cfg.clone()),
@@ -518,7 +532,10 @@ async fn unexpected_terminal_wallet_is_reaped_and_concurrent_retry_replaces_once
         async move { service.unregister_wallet(&first).await }
     });
     acknowledge_next_wallet_removal(&mut backfill_rx).await;
-    unregistering.await.expect("first actor cleanup joins");
+    unregistering
+        .await
+        .expect("first actor cleanup joins")
+        .unwrap();
     service.cancel.cancel();
     drop(terminal);
     drop(first);
@@ -539,7 +556,7 @@ async fn terminal_reaper_cleanup_failure_shuts_down_service_before_successor_ins
     );
     let scope = test_scope();
     let rpc_url = Url::parse("http://127.0.0.1:1").expect("rpc url");
-    let service = test_chain_service(
+    let (service, backfill) = test_chain_service_with_backfill(
         Arc::clone(&db),
         test_chain_config(
             &scope,
@@ -553,7 +570,9 @@ async fn terminal_reaper_cleanup_failure_shuts_down_service_before_successor_ins
             Arc::clone(&db),
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
         ),
+        test_proxy_poi_policy(),
     );
+    drop(backfill);
     let mut terminal_cfg = test_wallet_config(&scope, rpc_url.clone());
     terminal_cfg.sync_to_block = Some(0);
     terminal_cfg.use_indexed_wallet_catch_up = false;
@@ -721,7 +740,7 @@ async fn replace_wallet_waits_for_old_worker_and_fences_stale_removal() {
             .is_some_and(|handle| handle.same_actor_as(&successor))
     );
 
-    service.unregister_wallet(&old_handle).await;
+    service.unregister_wallet(&old_handle).await.unwrap();
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
@@ -753,7 +772,10 @@ async fn replace_wallet_waits_for_old_worker_and_fences_stale_removal() {
             }
         }
     }
-    unregistering.await.expect("successor cleanup joins");
+    unregistering
+        .await
+        .expect("successor cleanup joins")
+        .unwrap();
     service.cancel.cancel();
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -848,7 +870,7 @@ async fn replace_wallet_owned_operation_survives_caller_abort() {
             .await
             .is_some_and(|handle| handle.same_actor_as(&successor))
     );
-    service.unregister_wallet(&old_handle).await;
+    service.unregister_wallet(&old_handle).await.unwrap();
     let unregistering = tokio::spawn({
         let service = Arc::clone(&service);
         let successor = successor.clone();
@@ -871,7 +893,10 @@ async fn replace_wallet_owned_operation_survives_caller_abort() {
             }
         }
     }
-    unregistering.await.expect("successor cleanup joins");
+    unregistering
+        .await
+        .expect("successor cleanup joins")
+        .unwrap();
     service.cancel.cancel();
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -1094,7 +1119,10 @@ async fn reset_wallets_serializes_replacement_until_actor_authority_is_released(
             }
         }
     }
-    unregistering.await.expect("successor cleanup joins");
+    unregistering
+        .await
+        .expect("successor cleanup joins")
+        .unwrap();
     service.cancel.cancel();
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -1159,7 +1187,10 @@ async fn wallet_lag_fallback_resets_timing_for_same_key_reincarnation() {
         async move { service.unregister_wallet(&first).await }
     });
     acknowledge_next_wallet_removal(&mut backfill_rx).await;
-    unregistering.await.expect("first actor cleanup joins");
+    unregistering
+        .await
+        .expect("first actor cleanup joins")
+        .unwrap();
     let second = service
         .register_wallet(cfg)
         .await
@@ -1181,7 +1212,10 @@ async fn wallet_lag_fallback_resets_timing_for_same_key_reincarnation() {
         async move { service.unregister_wallet(&second).await }
     });
     acknowledge_next_wallet_removal(&mut backfill_rx).await;
-    unregistering.await.expect("second actor cleanup joins");
+    unregistering
+        .await
+        .expect("second actor cleanup joins")
+        .unwrap();
     service.cancel.cancel();
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -1437,7 +1471,7 @@ async fn session_removal_routes_by_handle_and_rejects_cross_service_actor_collis
     assert_eq!(handle_a.actor_id(), 1);
     assert_eq!(handle_b.actor_id(), 1);
 
-    service_b.unregister_wallet(&handle_a).await;
+    service_b.unregister_wallet(&handle_a).await.unwrap();
     assert!(service_a.wallet_handle(&shared_cache_key).await.is_some());
     assert!(service_b.wallet_handle(&shared_cache_key).await.is_some());
 
@@ -1460,7 +1494,7 @@ async fn session_removal_routes_by_handle_and_rejects_cross_service_actor_collis
         .await
         .expect("register replacement chain A actor");
     assert_ne!(replacement_a.actor_id(), handle_a.actor_id());
-    service_a.unregister_wallet(&handle_a).await;
+    service_a.unregister_wallet(&handle_a).await.unwrap();
     manager
         .remove_wallet_session(&handle_a)
         .await
@@ -1501,7 +1535,10 @@ async fn session_removal_routes_by_handle_and_rejects_cross_service_actor_collis
     assert_eq!(reincarnated_handle_a.actor_id(), handle_a.actor_id());
     assert_eq!(reincarnated_handle_a.chain_key(), handle_a.chain_key());
 
-    reincarnated_service_a.unregister_wallet(&handle_a).await;
+    reincarnated_service_a
+        .unregister_wallet(&handle_a)
+        .await
+        .unwrap();
     assert!(
         reincarnated_service_a
             .wallet_handle(&shared_cache_key)
@@ -1512,7 +1549,8 @@ async fn session_removal_routes_by_handle_and_rejects_cross_service_actor_collis
     let current_handle_clone = reincarnated_handle_a.clone();
     reincarnated_service_a
         .unregister_wallet(&current_handle_clone)
-        .await;
+        .await
+        .expect("unregister current actor");
     assert!(
         reincarnated_service_a
             .wallet_handle(&shared_cache_key)
@@ -1522,7 +1560,7 @@ async fn session_removal_routes_by_handle_and_rejects_cross_service_actor_collis
     );
     reincarnated_service_a.shutdown().await;
 
-    manager.remove_all_wallets().await;
+    manager.remove_all_wallets().await.unwrap();
     manager.shutdown().await;
     drop(handle_a);
     drop(handle_b);
@@ -1639,6 +1677,13 @@ async fn shutdown_terminalizes_readiness_and_awaits_owned_worker_panic() {
 }
 
 async fn acknowledge_next_wallet_removal(rx: &mut mpsc::Receiver<BackfillRequest>) {
+    next_wallet_removal(rx)
+        .await
+        .send(())
+        .expect("acknowledge wallet removal");
+}
+
+async fn next_wallet_removal(rx: &mut mpsc::Receiver<BackfillRequest>) -> oneshot::Sender<()> {
     loop {
         match rx.recv().await.expect("backfill receiver remains active") {
             BackfillRequest::Add {
@@ -1646,10 +1691,259 @@ async fn acknowledge_next_wallet_removal(rx: &mut mpsc::Receiver<BackfillRequest
             } => {
                 driver.retire(&cache_key).await;
             }
-            BackfillRequest::Remove { response, .. } => {
-                response.send(()).expect("acknowledge wallet removal");
-                return;
-            }
+            BackfillRequest::Remove { response, .. } => return response,
         }
     }
+}
+
+fn controlled_chain(
+    db: &Arc<DbStore>,
+    chain_id: u64,
+) -> (
+    Arc<ChainService>,
+    WalletConfig,
+    mpsc::Receiver<BackfillRequest>,
+) {
+    let scope = ChainScope {
+        chain_id,
+        ..test_scope()
+    };
+    let rpc = Url::parse("http://127.0.0.1:1").expect("rpc url");
+    let chain = test_chain_config(
+        &scope,
+        Arc::new(QueryRpcPool::new(vec![rpc.clone()], Duration::from_secs(1))),
+        None,
+    );
+    let (service, requests) = test_chain_service_with_backfill(
+        Arc::clone(db),
+        chain,
+        ChainPublicDataPlane::new(Arc::clone(db), Arc::new(AtomicU64::new(0))),
+        test_proxy_poi_policy(),
+    );
+    let mut cfg = test_wallet_config(&scope, rpc);
+    cfg.sync_to_block = Some(0);
+    cfg.use_indexed_wallet_catch_up = false;
+    (service, cfg, requests)
+}
+
+async fn register_with_controlled_retirement(
+    manager: &SyncManager,
+    db: &Arc<DbStore>,
+    chain_id: u64,
+) -> (WalletHandle, mpsc::Receiver<BackfillRequest>) {
+    let (service, cfg, requests) = controlled_chain(db, chain_id);
+    manager.insert_chain_for_test(cfg.chain, service);
+    (
+        manager.add_wallet(cfg).await.expect("register wallet"),
+        requests,
+    )
+}
+
+#[tokio::test]
+async fn bulk_removal_waits_for_every_chain_and_reports_cancelled_unregister_failure() {
+    let root_dir = temp_db_root("cancelled-unregister");
+    let db = Arc::new(
+        DbStore::open(DbConfig {
+            root_dir: root_dir.clone(),
+        })
+        .expect("open db"),
+    );
+    let manager =
+        Arc::new(SyncManager::new(Arc::clone(&db), test_proxy_poi_policy()).expect("manager"));
+    let (first, mut first_requests) = register_with_controlled_retirement(&manager, &db, 1).await;
+    let (second, mut second_requests) = register_with_controlled_retirement(&manager, &db, 2).await;
+
+    let unregister = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let first = first.clone();
+        async move { manager.remove_wallet_session(&first).await }
+    });
+    let missing_ack = next_wallet_removal(&mut first_requests).await;
+    unregister.abort();
+    assert!(unregister.await.expect_err("caller aborted").is_cancelled());
+    assert!(
+        !missing_ack.is_closed(),
+        "the owned task still awaits removal"
+    );
+
+    drop(missing_ack);
+    assert!(matches!(
+        manager.remove_wallet_session(&first).await,
+        Err(crate::SyncManagerError::Chain(
+            ChainError::WalletBackfillRetirementFailed
+        ))
+    ));
+    let drain = manager.remove_all_wallets();
+    tokio::pin!(drain);
+    let other_ack = tokio::select! {
+        result = &mut drain => panic!("drain returned before removals: {result:?}"),
+        response = next_wallet_removal(&mut second_requests) => response,
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("second removal stalled"),
+    };
+    assert!(
+        futures::poll!(&mut drain).is_pending(),
+        "must await the other chain after failure"
+    );
+    other_ack.send(()).expect("acknowledge second chain");
+    assert!(matches!(
+        drain.await,
+        Err(crate::SyncManagerError::Chain(
+            ChainError::WalletBackfillRetirementFailed
+        ))
+    ));
+    manager
+        .remove_wallet_session(&second)
+        .await
+        .expect("second chain retired successfully");
+    manager.shutdown().await;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn bulk_removal_drains_replacement_before_its_task_first_runs() {
+    let root_dir = temp_db_root("replace-before-drain");
+    let db = Arc::new(
+        DbStore::open(DbConfig {
+            root_dir: root_dir.clone(),
+        })
+        .expect("open db"),
+    );
+    let manager = SyncManager::new(Arc::clone(&db), test_proxy_poi_policy()).expect("manager");
+    let (service, cfg, mut requests) = controlled_chain(&db, 1);
+    let key = cfg.chain;
+    let cache_key = cfg.cache_key.clone();
+    manager.insert_chain_for_test(key, service);
+    let mut replacement = Box::pin(manager.replace_wallet(cfg));
+    assert!(futures::poll!(&mut replacement).is_pending());
+    drop(replacement);
+
+    // No yield between spawning the replacement and polling the drain.
+    let mut drain = Box::pin(manager.remove_all_wallets());
+    assert!(futures::poll!(&mut drain).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(drain, acknowledge_next_wallet_removal(&mut requests));
+        result.expect("drain replacement");
+    })
+    .await
+    .expect("replacement retired");
+    tokio::task::yield_now().await;
+    assert!(
+        manager
+            .wallet_handle(&key, cache_key.as_str())
+            .await
+            .is_none()
+    );
+    manager.shutdown().await;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn session_and_bulk_removal_observe_wallet_retirement_during_chain_removal() {
+    let root_dir = temp_db_root("retiring-chain");
+    let db = Arc::new(
+        DbStore::open(DbConfig {
+            root_dir: root_dir.clone(),
+        })
+        .expect("open db"),
+    );
+    let manager = SyncManager::new(Arc::clone(&db), test_proxy_poi_policy()).expect("manager");
+    let (wallet, mut requests) = register_with_controlled_retirement(&manager, &db, 1).await;
+
+    let removal = manager.remove_chain(wallet.chain_key());
+    tokio::pin!(removal);
+    let ack = tokio::select! {
+        () = &mut removal => panic!("chain removed before wallet retirement"),
+        response = next_wallet_removal(&mut requests) => response,
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("chain removal stalled"),
+    };
+    let drain = manager.remove_all_wallets();
+    let session = manager.remove_wallet_session(&wallet);
+    tokio::pin!(drain, session);
+    assert!(futures::poll!(&mut drain).is_pending());
+    assert!(futures::poll!(&mut session).is_pending());
+    drop(ack);
+    let results = tokio::time::timeout(Duration::from_secs(5), async {
+        removal.await;
+        [drain.await, session.await]
+    })
+    .await
+    .expect("chain and wallet retirement completed");
+    for result in results {
+        assert!(matches!(
+            result,
+            Err(crate::SyncManagerError::Chain(
+                ChainError::WalletBackfillRetirementFailed
+            ))
+        ));
+    }
+    assert!(matches!(
+        manager.remove_wallet_session(&wallet).await,
+        Err(crate::SyncManagerError::ChainNotFound)
+    ));
+    manager.shutdown().await;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn cancelled_registration_finishes_terminal_retirement_without_installing_a_successor() {
+    let root_dir = temp_db_root("cancelled-registration");
+    let db = Arc::new(
+        DbStore::open(DbConfig {
+            root_dir: root_dir.clone(),
+        })
+        .expect("open db"),
+    );
+    let (service, mut cfg, mut requests) = controlled_chain(&db, 1);
+    let first = service
+        .register_wallet(cfg.clone())
+        .await
+        .expect("first wallet");
+
+    // Queue the registration ahead of the terminal reaper on Tokio's FIFO mutex.
+    let gate = service.wallet_registration_gate.lock().await;
+    let mut registering = Box::pin(service.register_wallet(cfg.clone()));
+    assert!(futures::poll!(&mut registering).is_pending());
+    service
+        .wallet
+        .read()
+        .await
+        .as_ref()
+        .expect("wallet")
+        .cancel
+        .cancel();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while first.readiness() != WalletReadiness::Shutdown {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker terminated");
+    drop(gate);
+    let ack = tokio::select! {
+        _ = &mut registering => panic!("registered before retirement"),
+        response = next_wallet_removal(&mut requests) => response,
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("retirement stalled"),
+    };
+    drop(registering);
+    let _ = ack.send(());
+    cfg.cache_key = test_cache_key("retry-after-cancel");
+    tokio::time::timeout(Duration::from_secs(5), service.register_wallet(cfg))
+        .await
+        .expect("retry completed")
+        .expect("register different successor");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            service.shutdown(),
+            acknowledge_next_wallet_removal(&mut requests)
+        );
+    })
+    .await
+    .expect("successor shutdown completed");
+    drop(service);
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }

@@ -86,6 +86,26 @@ struct ArtifactSpec {
     commitments: usize,
 }
 
+struct FetchedArtifacts {
+    zkey_br: Vec<u8>,
+    wasm_br: Vec<u8>,
+    expected: ArtifactHashes,
+}
+
+impl FetchedArtifacts {
+    async fn materialize(
+        self,
+        paths: ArtifactPaths,
+        force: bool,
+    ) -> Result<ArtifactPaths, ArtifactError> {
+        tokio::task::spawn_blocking(move || {
+            materialize_artifacts(&self.zkey_br, &self.wasm_br, &self.expected, paths, force)
+        })
+        .await
+        .map_err(ArtifactError::MaterializationTask)?
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ArtifactHashes {
     zkey: FixedBytes<32>,
@@ -227,7 +247,7 @@ impl ArtifactSource {
         let paths = self.artifact_paths(&variant);
         // Cache hits skip the hash check, so callers must protect the cache directory from
         // untrusted writes: a replaced wasm module can print private witness inputs to stdout.
-        if paths.zkey.exists() && paths.wasm.exists() {
+        if paths.cached() {
             return Ok(paths);
         }
         self.download_variant(&variant, false).await
@@ -238,13 +258,28 @@ impl ArtifactSource {
         max_inputs: usize,
         max_outputs: usize,
     ) -> Result<ArtifactPaths, ArtifactError> {
-        let variant = poi_variant_name(max_inputs, max_outputs);
-        assert_supported_poi_variant(&variant)?;
-        let paths = self.artifact_paths(&variant);
-        if paths.zkey.exists() && paths.wasm.exists() {
-            return Ok(paths);
-        }
+        let variant = checked_poi_variant(max_inputs, max_outputs)?;
         self.download_variant(&variant, false).await
+    }
+
+    pub(crate) async fn ensure_requested_poi_artifacts(
+        &self,
+        max_inputs: usize,
+        max_outputs: usize,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Option<ArtifactPaths>, ArtifactError> {
+        let variant = checked_poi_variant(max_inputs, max_outputs)?;
+        let paths = self.artifact_paths(&variant);
+        if paths.cached() {
+            return Ok(Some(paths));
+        }
+        let fetched = tokio::select! {
+            biased;
+            () = cancelled => return Ok(None),
+            result = self.fetch_variant(&variant) => result?,
+        };
+        // Once the blocking cache write starts, the worker must join it.
+        fetched.materialize(paths, false).await.map(Some)
     }
 
     pub async fn download_variants(
@@ -265,10 +300,16 @@ impl ArtifactSource {
         force: bool,
     ) -> Result<ArtifactPaths, ArtifactError> {
         let paths = self.artifact_paths(variant);
-        if !force && paths.zkey.exists() && paths.wasm.exists() {
+        if !force && paths.cached() {
             return Ok(paths);
         }
+        self.fetch_variant(variant)
+            .await?
+            .materialize(paths, force)
+            .await
+    }
 
+    async fn fetch_variant(&self, variant: &str) -> Result<FetchedArtifacts, ArtifactError> {
         let expected =
             self.load_hashes()?
                 .remove(variant)
@@ -285,11 +326,11 @@ impl ArtifactSource {
         let zkey_br = self.fetch_artifact(&cids.zkey).await?;
         let wasm_br = self.fetch_artifact(&cids.wasm).await?;
 
-        tokio::task::spawn_blocking(move || {
-            materialize_artifacts(&zkey_br, &wasm_br, &expected, paths, force)
+        Ok(FetchedArtifacts {
+            zkey_br,
+            wasm_br,
+            expected,
         })
-        .await
-        .map_err(ArtifactError::MaterializationTask)?
     }
 
     async fn fetch_artifact(&self, artifact: &ArtifactCid) -> Result<Vec<u8>, ArtifactError> {
@@ -399,6 +440,18 @@ impl ArtifactSource {
 pub struct ArtifactPaths {
     pub zkey: PathBuf,
     pub wasm: PathBuf,
+}
+
+impl ArtifactPaths {
+    fn cached(&self) -> bool {
+        self.zkey.exists() && self.wasm.exists()
+    }
+}
+
+fn checked_poi_variant(max_inputs: usize, max_outputs: usize) -> Result<String, ArtifactError> {
+    let variant = poi_variant_name(max_inputs, max_outputs);
+    assert_supported_poi_variant(&variant)?;
+    Ok(variant)
 }
 
 #[must_use]

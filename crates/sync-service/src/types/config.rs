@@ -275,6 +275,11 @@ pub struct WalletConfig {
     pub spending_public_key: Option<[U256; 2]>,
     pub progress_tx: Option<SyncProgressSender>,
     pub cache_store: Option<Arc<dyn WalletCacheStore>>,
+    /// Allow proof recovery, publication, dedicated verification and retries, including
+    /// early unshields. When false, scanning and owned POI status reads still use
+    /// the configured local corpus or authorized proxy. Sender evidence is retained
+    /// for later recovery unless current local data already establishes validity.
+    pub proof_maintenance: bool,
     pub poi_recovery_prover: Option<ProverService>,
     pub use_indexed_wallet_catch_up: bool,
 }

@@ -27,7 +27,7 @@ use railgun_wallet::scan::{IndexedNullifierInput, WalletScanInputRows};
 use railgun_wallet::tx::PoiMerkleProofSource;
 use railgun_wallet::wallet_cache::serialize_wallet_utxo;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{RwLock, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -380,7 +380,21 @@ fn test_chain_service_with_policy(
     public_data_plane: ChainPublicDataPlane,
     poi_policy: GlobalPoiPolicy,
 ) -> Arc<ChainService> {
-    test_chain_service_with_backfill(db, chain, public_data_plane, poi_policy).0
+    let (service, requests) =
+        test_chain_service_with_backfill(db, chain, public_data_plane, poi_policy);
+    acknowledge_backfill_removals(requests);
+    service
+}
+
+// These fixtures have no backfill loop or active cursors to drain.
+fn acknowledge_backfill_removals(mut requests: mpsc::Receiver<BackfillRequest>) {
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            if let BackfillRequest::Remove { response, .. } = request {
+                let _ = response.send(());
+            }
+        }
+    });
 }
 
 fn test_chain_service_with_backfill(
@@ -423,7 +437,8 @@ fn test_chain_service_with_poi_submitter(
             backfill_tx,
             archive_provider: None,
             wallet: RwLock::new(None),
-            wallet_registration_gate: Mutex::new(()),
+            backfill_task: std::sync::Mutex::new(None),
+            wallet_registration_gate: Arc::default(),
             cancel: CancellationToken::new(),
             live_log_task: std::sync::Mutex::new(None),
             poi_submitter,
@@ -491,6 +506,7 @@ fn test_wallet_config(scope: &ChainScope, quick_sync_endpoint: Url) -> WalletCon
         spending_public_key: None,
         progress_tx: None,
         cache_store: None,
+        proof_maintenance: true,
         poi_recovery_prover: None,
         use_indexed_wallet_catch_up: true,
     }

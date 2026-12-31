@@ -1,5 +1,8 @@
 use std::ops::ControlFlow;
 
+use tokio::sync::OwnedMutexGuard;
+
+use crate::chain::types::WalletRetirement;
 use crate::chain::{
     WalletPoiRuntime, WalletRegistration, WalletWorkerServices, wallet_cache_store,
     wallet_finish_result_removes_cursor, wallet_finish_retry_request,
@@ -43,7 +46,7 @@ impl ChainService {
 
     async fn reap_terminal_wallet_registration(&self, handle: &WalletHandle) {
         let cache_key = handle.cache_key.as_str();
-        let _registration_guard = self.wallet_registration_gate.lock().await;
+        let mut retirement = self.wallet_registration_gate.lock().await;
         let registration = {
             let mut wallet = self.wallet.write().await;
             let is_exact_terminal = wallet.as_ref().is_some_and(|registration| {
@@ -56,7 +59,10 @@ impl ChainService {
             return;
         };
         Self::begin_wallet_shutdown(&registration);
-        if let Err(err) = self.finish_wallet_retirement(cache_key, registration).await {
+        if let Err(err) = self
+            .finish_wallet_retirement(&mut retirement, registration)
+            .await
+        {
             warn!(?err, cache_key = %cache_key, "terminal wallet cleanup failed");
             self.begin_shutdown();
         }
@@ -71,8 +77,10 @@ impl ChainService {
         self: &Arc<Self>,
         cfg: WalletConfig,
     ) -> Result<WalletHandle, ChainError> {
-        let _registration_guard = self.wallet_registration_gate.lock().await;
-        self.register_wallet_locked(cfg).await
+        let retirement = Arc::clone(&self.wallet_registration_gate)
+            .lock_owned()
+            .await;
+        self.register_wallet_locked(cfg, retirement).await
     }
 
     /// Retires the current wallet, if any, before installing the successor.
@@ -80,8 +88,13 @@ impl ChainService {
         self: &Arc<Self>,
         cfg: WalletConfig,
     ) -> Result<WalletHandle, ChainError> {
+        // Admit the replacement before detaching it. A later drain must
+        // queue behind it even if the caller drops the join handle immediately.
+        let retirement = Arc::clone(&self.wallet_registration_gate)
+            .lock_owned()
+            .await;
         let service = Arc::clone(self);
-        tokio::spawn(async move { service.replace_wallet_owned(cfg).await })
+        tokio::spawn(async move { service.replace_wallet_owned(cfg, retirement).await })
             .await
             .map_err(|_| ChainError::WalletReplacementTaskFailed)?
     }
@@ -89,29 +102,30 @@ impl ChainService {
     async fn replace_wallet_owned(
         self: &Arc<Self>,
         cfg: WalletConfig,
+        mut retirement: OwnedMutexGuard<WalletRetirement>,
     ) -> Result<WalletHandle, ChainError> {
-        let _registration_guard = self.wallet_registration_gate.lock().await;
         if self.cancel.is_cancelled() {
             return Err(ChainError::Shutdown);
         }
         let registration = self.wallet.write().await.take();
         if let Some(registration) = registration {
-            let cache_key = registration.cfg.cache_key.clone();
             Self::begin_wallet_retirement(&registration);
-            self.finish_wallet_retirement(cache_key.as_str(), registration)
+            self.finish_wallet_retirement(&mut retirement, registration)
                 .await?;
         }
-        self.register_wallet_locked(cfg).await
+        self.register_wallet_locked(cfg, retirement).await
     }
 
     async fn register_wallet_locked(
         self: &Arc<Self>,
         cfg: WalletConfig,
+        mut retirement: OwnedMutexGuard<WalletRetirement>,
     ) -> Result<WalletHandle, ChainError> {
         let cache_key = cfg.cache_key.clone();
         if self.cancel.is_cancelled() {
             return Err(ChainError::Shutdown);
         }
+        retirement.result()?;
         let terminal_registration = {
             let mut wallet = self.wallet.write().await;
             if let Some(existing) = wallet
@@ -129,9 +143,9 @@ impl ChainService {
             wallet.take()
         };
         if let Some(registration) = terminal_registration {
-            let retired_cache_key = registration.cfg.cache_key.clone();
             Self::begin_wallet_shutdown(&registration);
-            self.finish_wallet_retirement(retired_cache_key.as_str(), registration)
+            retirement = self
+                .retire_during_registration(retirement, registration)
                 .await?;
         }
 
@@ -242,7 +256,7 @@ impl ChainService {
                 drop(prepared);
                 let registration = registration;
                 if let Err(err) = self
-                    .finish_wallet_retirement(cache_key.as_str(), registration)
+                    .retire_during_registration(retirement, registration)
                     .await
                 {
                     warn!(?err, cache_key = %cache_key, "wallet shutdown cleanup failed");
@@ -261,7 +275,7 @@ impl ChainService {
                 let cache_key = registration.cfg.cache_key.clone();
                 Self::begin_wallet_retirement(&registration);
                 if let Err(cleanup_err) = self
-                    .finish_wallet_retirement(cache_key.as_str(), registration)
+                    .retire_during_registration(retirement, registration)
                     .await
                 {
                     warn!(
@@ -791,24 +805,74 @@ impl ChainService {
         }
     }
 
-    pub async fn unregister_wallet(&self, handle: &WalletHandle) {
-        let cache_key = handle.cache_key.as_str();
-        let _registration_guard = self.wallet_registration_gate.lock().await;
+    /// Retires just this actor. A stale handle cannot stop its successor.
+    ///
+    /// Once the registration is taken, an owned task holds the registration
+    /// gate through backfill removal and the worker join. A concurrent caller
+    /// or bulk drain waits on that gate and sees any failure even if the first
+    /// caller was cancelled. A failed drain requires replacing this service.
+    pub async fn unregister_wallet(
+        self: &Arc<Self>,
+        handle: &WalletHandle,
+    ) -> Result<(), ChainError> {
+        self.unregister_matching_wallet(Some(handle)).await
+    }
+
+    /// Retires the current actor or awaits the outcome of an earlier unregister.
+    pub async fn unregister_all_wallets(self: &Arc<Self>) -> Result<(), ChainError> {
+        self.unregister_matching_wallet(None).await
+    }
+
+    async fn unregister_matching_wallet(
+        self: &Arc<Self>,
+        expected: Option<&WalletHandle>,
+    ) -> Result<(), ChainError> {
+        let mut retirement = Arc::clone(&self.wallet_registration_gate)
+            .lock_owned()
+            .await;
         let registration = {
             let mut wallet = self.wallet.write().await;
-            let is_current = wallet.as_ref().is_some_and(|registration| {
-                registration.cfg.cache_key.as_str() == cache_key
-                    && registration.handle.same_actor_as(handle)
-            });
-            is_current.then(|| wallet.take()).flatten()
+            if let Some(expected) = expected
+                && wallet
+                    .as_ref()
+                    .is_some_and(|current| !current.handle.same_actor_as(expected))
+            {
+                return Ok(());
+            }
+            wallet.take()
         };
         let Some(registration) = registration else {
-            return;
+            return retirement.result();
         };
+        *retirement = WalletRetirement::Interrupted;
         Self::begin_wallet_retirement(&registration);
-        if let Err(err) = self.finish_wallet_retirement(cache_key, registration).await {
-            warn!(?err, cache_key = %cache_key, "wallet retirement cleanup failed");
-        }
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            service
+                .finish_wallet_retirement(&mut retirement, registration)
+                .await
+        })
+        .await
+        .map_err(|_| ChainError::WalletRetirementTaskFailed)?
+    }
+
+    // Only the drain survives cancellation. Return the gate to a live caller so
+    // it can install its successor without another registration intervening.
+    async fn retire_during_registration(
+        self: &Arc<Self>,
+        mut retirement: OwnedMutexGuard<WalletRetirement>,
+        registration: WalletRegistration,
+    ) -> Result<OwnedMutexGuard<WalletRetirement>, ChainError> {
+        *retirement = WalletRetirement::Interrupted;
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            service
+                .finish_wallet_retirement(&mut retirement, registration)
+                .await?;
+            Ok(retirement)
+        })
+        .await
+        .map_err(|_| ChainError::WalletRetirementTaskFailed)?
     }
 
     fn begin_wallet_retirement(registration: &WalletRegistration) {
@@ -825,16 +889,32 @@ impl ChainService {
         registration.cancel.cancel();
     }
 
+    // A shutdown can close the mailbox before Remove is sent. Only a
+    // successful join proves the loop retired its cursor and queued drivers.
+    async fn backfill_shutdown_completed(&self) -> bool {
+        let task = self
+            .backfill_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match task {
+            Some(task) => task.await.is_ok(),
+            None => false,
+        }
+    }
+
     pub(super) async fn finish_wallet_retirement(
         &self,
-        cache_key: &str,
+        retirement: &mut WalletRetirement,
         registration: WalletRegistration,
     ) -> Result<(), ChainError> {
+        *retirement = WalletRetirement::Interrupted;
+        let cache_key = registration.cfg.cache_key.as_str();
         let chain_id = self.chain.deployment.chain_id;
         let actor_id = registration.handle.actor_id();
         let (response_tx, response_rx) = oneshot::channel();
         let backfill_started = Instant::now();
-        let backfill_result = match self
+        let acknowledged = match self
             .backfill_tx
             .send(BackfillRequest::Remove {
                 cache_key: cache_key.to_string(),
@@ -843,49 +923,30 @@ impl ChainService {
             })
             .await
         {
-            Ok(()) => response_rx
-                .await
-                .map_err(|_| ChainError::WalletBackfillRetirementFailed),
-            Err(_) => Err(ChainError::WalletBackfillRetirementFailed),
+            Ok(()) => response_rx.await.is_ok(),
+            Err(_) => self.cancel.is_cancelled() && self.backfill_shutdown_completed().await,
         };
         debug!(
             chain_id,
             actor_id,
             elapsed_ms = backfill_started.elapsed().as_millis(),
-            acknowledged = backfill_result.is_ok(),
+            acknowledged,
             "wallet backfill retirement acknowledgement"
         );
         let worker_started = Instant::now();
-        let worker_result = registration
-            .worker
-            .await
-            .map_err(|_| ChainError::WalletWorkerRetirementFailed);
+        let joined = registration.worker.await.is_ok();
         debug!(
             chain_id,
             actor_id,
             elapsed_ms = worker_started.elapsed().as_millis(),
-            joined = worker_result.is_ok(),
+            joined,
             "wallet worker retirement join"
         );
-        match (backfill_result, worker_result) {
-            (Err(backfill_err), _) => Err(backfill_err),
-            (Ok(()), Err(worker_err)) => Err(worker_err),
-            (Ok(()), Ok(())) => Ok(()),
-        }
-    }
-
-    pub async fn unregister_all_wallets(&self) {
-        let _registration_guard = self.wallet_registration_gate.lock().await;
-        let registration = self.wallet.write().await.take();
-        if let Some(registration) = registration {
-            let cache_key = registration.cfg.cache_key.clone();
-            Self::begin_wallet_retirement(&registration);
-            if let Err(err) = self
-                .finish_wallet_retirement(cache_key.as_str(), registration)
-                .await
-            {
-                warn!(?err, cache_key = %cache_key, "wallet cleanup failed");
-            }
-        }
+        *retirement = match (acknowledged, joined) {
+            (false, _) => WalletRetirement::BackfillFailed,
+            (true, false) => WalletRetirement::WorkerFailed,
+            (true, true) => WalletRetirement::Complete,
+        };
+        retirement.result()
     }
 }

@@ -8,11 +8,11 @@ use super::{
     IndexedArtifactSourceConfig, Instant, Instrument, LocalPoiStatusReader, MerkleForest, Mutex,
     OutputPoiRecoveryRun, PendingOutputPoiContextIntent, PendingOutputPoiTentativeAttemptKey,
     PendingOutputPoiTentativeCandidate, PendingOutputPoiTentativeLocalStatus, PendingWalletReset,
-    PoiMaintenanceController, PoiMaintenanceError, PoiPrivateRows, PoiProxyFallback,
-    PoiRemoteJobKey, PoiRpcClient, PoiStatusReader, PublicPoiCorpusHandle, PublicPoiCorpusKey,
-    RwLock, SenderCandidateRecoveryReport, SenderUnshieldAttempts, SharedLogBatch,
-    SyncProgressStage, SyncProgressUpdate, WALLET_POI_REFRESH_INTERVAL, WalletActorCommitToken,
-    WalletActorCredential, WalletActorLifecycleCell, WalletActorState, WalletBackfillApplyResult,
+    PoiMaintenanceController, PoiMaintenanceError, PoiPrivateRows, PoiRemoteJobKey, PoiRpcClient,
+    PoiStatusReader, PublicPoiCorpusHandle, PublicPoiCorpusKey, RwLock,
+    SenderCandidateRecoveryReport, SenderUnshieldAttempts, SharedLogBatch, SyncProgressStage,
+    SyncProgressUpdate, WALLET_POI_REFRESH_INTERVAL, WalletActorCommitToken, WalletActorCredential,
+    WalletActorLifecycleCell, WalletActorState, WalletBackfillApplyResult,
     WalletBackfillFinishResult, WalletBackfillGrant, WalletBackfillOwnerDisposition,
     WalletBackfillOwnerSignal, WalletBackfillRejectReason, WalletBackfillResetResult,
     WalletBackfillStartResult, WalletCacheError, WalletCacheStore, WalletCheckpointMutation,
@@ -362,12 +362,19 @@ struct WalletActorStart {
 
 /// Spawns the actor task, and the supervisor that terminalizes a panicked actor and then shuts
 /// down the actor's POI jobs.
-fn spawn_wallet_actor(start: WalletActorStart) -> JoinHandle<()> {
+fn spawn_wallet_actor(mut start: WalletActorStart) -> JoinHandle<()> {
     let chain_id = start.cfg.chain.chain_id;
     let worker_panic_handle = start.worker_handle.clone();
     let worker_observation = Arc::clone(&start.maintenance_observation);
     let worker_cache_key = start.cfg.cache_key.clone();
     let supervisor_poi_jobs = start.poi_jobs.clone();
+    // Scope only the actor's copy. Registration and other wallets may keep
+    // using the original pool after this supervisor has retired.
+    let prover_drain = start.cfg.poi_recovery_prover.as_mut().map(|prover| {
+        let (scoped, drain) = prover.scoped_poi_prover();
+        *prover = scoped;
+        drain
+    });
     let actor_worker =
         tokio::spawn(run_wallet_actor(start).instrument(tracing::error_span!("wallet", chain_id)));
     tokio::spawn(async move {
@@ -376,6 +383,9 @@ fn spawn_wallet_actor(start: WalletActorStart) -> JoinHandle<()> {
             worker_panic_handle.terminalize_panicked_actor(&worker_observation);
         }
         supervisor_poi_jobs.shutdown().await;
+        if let Some(drain) = prover_drain {
+            drain.await;
+        }
     })
 }
 

@@ -61,6 +61,59 @@ async fn all_match_lookup_returns_zero_one_and_multiple_rows_in_index_order_acro
 }
 
 #[tokio::test]
+async fn batched_lookup_keeps_validated_rows_separate_from_artifact_fallback() {
+    use crate::chain::{ChainPublicDataPlane, PublicTxidCacheKey};
+
+    let root_dir = temp_db_root();
+    let db = Arc::new(
+        DbStore::open(DbConfig {
+            root_dir: root_dir.clone(),
+        })
+        .expect("open db"),
+    );
+    let key = test_cache_key();
+    let mut manifest = seed_validated_pages(
+        &db,
+        key,
+        vec![
+            vec![indexed_transaction(0x11, 1, 2, 3)],
+            vec![
+                indexed_transaction(0x11, 4, 5, 6),
+                indexed_transaction(0x22, 7, 8, 9),
+                indexed_transaction(0x11, 10, 11, 12),
+            ],
+        ],
+    )
+    .await;
+    // The last row shares a hash with validated rows and must not be mixed in.
+    manifest.latest_validated_txid_index = Some(1);
+    manifest.artifact_cached_txid_index = Some(3);
+    let cache = TxidPublicCache::new(&db, key);
+    let permit = cache.begin_write().await;
+    manifest.write_to(&permit).expect("write mixed bounds");
+    drop(permit);
+
+    let plane = ChainPublicDataPlane::new(db, Arc::new(AtomicU64::new(0)));
+    let key = PublicTxidCacheKey::new(artifact_scope(), TEST_TXID_VERSION);
+    let [validated, artifact, absent] = [0x11, 0x22, 0x33].map(|b| FixedBytes::from([b; 32]));
+    let batch = plane
+        .txid_transactions_for_outer_hashes(
+            &key,
+            [validated, artifact, absent].into_iter().collect(),
+        )
+        .await;
+    assert!(!batch.contains_key(&absent));
+    for hash in [validated, artifact] {
+        let single = plane
+            .txid_transactions_for_outer_hash_with_authority(&key, hash)
+            .expect("lookup single hash");
+        assert_eq!(batch[&hash], single);
+    }
+    drop(plane);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
 async fn all_match_lookup_fails_on_unreadable_later_validated_page() {
     let root_dir = temp_db_root();
     let db = DbStore::open(DbConfig {

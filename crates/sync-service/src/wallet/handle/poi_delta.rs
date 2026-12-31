@@ -195,6 +195,8 @@ pub(crate) struct ExpectedPoiCorpusRevision {
 pub(crate) enum OwnedPoiPrivateDelta {
     /// Restore the consumed scan candidate without applying the replay to wallet state.
     SenderCandidateReconstruction(SenderCandidateReconstructionDelta),
+    /// Retire only the still-current, locally valid candidates from one paused pass.
+    PassiveSenderRetirements(super::super::sender_candidate_recovery::PassiveSenderRetirements),
     /// Retire an exact sender candidate after the actor re-reads local artifact POI status, or
     /// keep only its remaining unshield work when `unshield` is set.
     SenderCandidateLocallyValid(SenderCandidateLocallyValidDelta),
@@ -236,8 +238,10 @@ pub(crate) struct SenderCandidateReconstructionDelta {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SenderCandidateLocallyValidDelta {
+    pub(crate) retain_change: bool,
     pub(crate) expected_candidate: SenderTransactionCandidate,
-    pub(crate) corpus: PublicPoiCorpusHandle,
+    pub(crate) expected_corpus: ExpectedPoiCorpusRevision,
+    pub(crate) active_list_keys: Vec<FixedBytes<32>>,
     pub(crate) public_data_fence: SenderCandidatePublicDataFence,
     pub(crate) unshield: Option<SenderTransactionCandidateUnshield>,
 }
@@ -266,6 +270,8 @@ pub(crate) struct SenderCandidateMaterializationDelta {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SenderCandidateUnshieldUpdateDelta {
+    pub(crate) expected_corpus: ExpectedPoiCorpusRevision,
+    pub(crate) active_list_keys: Vec<FixedBytes<32>>,
     pub(crate) expected_candidate: SenderTransactionCandidate,
     pub(crate) public_data_fence: SenderCandidatePublicDataFence,
     pub(crate) replacement: Option<SenderTransactionCandidate>,
@@ -273,9 +279,12 @@ pub(crate) struct SenderCandidateUnshieldUpdateDelta {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SenderCandidateUnshieldValidatedDelta {
+    pub(crate) retain_change: bool,
     pub(crate) expected_candidate: SenderTransactionCandidate,
     pub(crate) validated_txids: Vec<FixedBytes<32>>,
-    pub(crate) corpus: PublicPoiCorpusHandle,
+    pub(crate) expected_corpus: ExpectedPoiCorpusRevision,
+    pub(crate) active_list_keys: Vec<FixedBytes<32>>,
+    pub(crate) public_data_fence: SenderCandidatePublicDataFence,
 }
 
 #[derive(Debug, Clone)]

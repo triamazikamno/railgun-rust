@@ -60,12 +60,32 @@ pub(super) async fn commit_pending_output_contexts(
         Ok(Err(_)) => return Err(WalletPrivateRequestError::PersistenceFailed),
         Err(reason) => return Err(wallet_private_request_error(&reason)),
     }
+    if cfg.proof_maintenance {
+        handoff_pending_contexts(
+            &permit,
+            cfg,
+            active_poi_list_keys,
+            poi_submitter,
+            &new_records,
+        )
+        .await;
+    }
+    Ok(new_records.len())
+}
+
+async fn handoff_pending_contexts(
+    permit: &WalletPrivateMutationPermit<'_>,
+    cfg: &WalletConfig,
+    active_poi_list_keys: &[FixedBytes<32>],
+    poi_submitter: &ChainPoiSubmitterHandle,
+    new_records: &[local_db::PendingOutputPoiContextRecord],
+) {
     let handoff = new_records
         .iter()
         .filter_map(|record| pending_output_poi_handoff_context(record, active_poi_list_keys))
         .collect::<Vec<_>>();
     if handoff.is_empty() {
-        return Ok(new_records.len());
+        return;
     }
     let handoff_count = handoff.len();
     if permit.revalidate().is_err() {
@@ -81,7 +101,6 @@ pub(super) async fn commit_pending_output_contexts(
             "pending output POI handoff skipped; chain PPOI submitter stopped"
         );
     }
-    Ok(new_records.len())
 }
 
 pub(super) fn spawn_pending_output_poi_tentative_job(

@@ -148,6 +148,7 @@ pub(super) fn new_prepared_wallet_handle(
         observation_rx,
         rev_rx,
         poi_refreshing_rx,
+        ppoi_submissions: watch::Sender::new(0),
         indexed_catch_up_rx,
         pending_overlay_tx,
         private_request_tx,

@@ -680,7 +680,7 @@ async fn backfill_slot_rejects_different_wallet_without_changing_active_target()
     assert_eq!(cursor.driver.token().actor_id(), active_actor_id);
     assert_eq!(cursor.driver.token().job_id(), SYNTHETIC_BACKFILL_JOB_ID);
 
-    service.unregister_wallet(&active).await;
+    service.unregister_wallet(&active).await.unwrap();
     drop(service);
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -725,7 +725,7 @@ async fn wallet_backfill_loop_rebases_non_contiguous_cursor_to_actor_progress() 
     let (_safe_head_tx, safe_head_rx) = watch::channel(110);
     let cancel = CancellationToken::new();
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_request_rx,
         Arc::clone(&rpcs),
         None,
@@ -800,7 +800,7 @@ async fn wallet_backfill_loop_rebases_non_contiguous_cursor_to_actor_progress() 
         .expect("rebased wallet backfill completed")
         .expect("actor response task completed");
 
-    service.unregister_wallet(&registered).await;
+    service.unregister_wallet(&registered).await.unwrap();
     cancel.cancel();
     drop(service);
     drop(db);
@@ -892,7 +892,7 @@ async fn wallet_backfill_loop_delivers_tail_before_warming_startup_gap_once() {
     let (_safe_head_tx, safe_head_rx) = watch::channel(110);
     let cancel = CancellationToken::new();
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_request_rx,
         Arc::clone(&rpcs),
         None,
@@ -974,7 +974,7 @@ async fn wallet_backfill_loop_delivers_tail_before_warming_startup_gap_once() {
         "delivery and warming together leave the window replayable"
     );
 
-    service.unregister_wallet(&registered).await;
+    service.unregister_wallet(&registered).await.unwrap();
     cancel.cancel();
     drop(service);
     drop(db);
@@ -1028,7 +1028,7 @@ async fn wallet_backfill_loop_reuses_cached_prefix_before_fetching_delivery_tail
     let (_safe_head_tx, safe_head_rx) = watch::channel(110);
     let cancel = CancellationToken::new();
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_request_rx,
         Arc::clone(&rpcs),
         None,
@@ -1109,7 +1109,7 @@ async fn wallet_backfill_loop_reuses_cached_prefix_before_fetching_delivery_tail
         "successful scheduler acquisition must retain the merged warm window"
     );
 
-    service.unregister_wallet(&registered).await;
+    service.unregister_wallet(&registered).await.unwrap();
     cancel.cancel();
     drop(service);
     drop(db);
@@ -1168,7 +1168,7 @@ async fn wallet_backfill_loop_reacquires_prefix_invalidated_before_tail_commit()
     let (_safe_head_tx, safe_head_rx) = watch::channel(110);
     let cancel = CancellationToken::new();
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_request_rx,
         Arc::clone(&rpcs),
         None,
@@ -1262,7 +1262,7 @@ async fn wallet_backfill_loop_reacquires_prefix_invalidated_before_tail_commit()
         "prefix invalidation must force full acquisition restoration before finish"
     );
 
-    service.unregister_wallet(&registered).await;
+    service.unregister_wallet(&registered).await.unwrap();
     cancel.cancel();
     drop(service);
     drop(db);
@@ -1318,7 +1318,7 @@ async fn wallet_backfill_loop_reacquires_full_window_after_stale_cached_delivery
     let (_safe_head_tx, safe_head_rx) = watch::channel(110);
     let cancel = CancellationToken::new();
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_request_rx,
         Arc::clone(&rpcs),
         None,
@@ -1429,7 +1429,7 @@ async fn wallet_backfill_loop_reacquires_full_window_after_stale_cached_delivery
         "retry must restore the full acquisition window",
     );
 
-    service.unregister_wallet(&registered).await;
+    service.unregister_wallet(&registered).await.unwrap();
     cancel.cancel();
     drop(service);
     drop(db);
@@ -1569,7 +1569,7 @@ async fn wallet_backfill_loop_abandons_malformed_warm_gap_before_delivering_tail
     let (_safe_head_tx, safe_head_rx) = watch::channel(110);
     let cancel = CancellationToken::new();
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_request_rx,
         Arc::clone(&rpcs),
         None,
@@ -1658,7 +1658,7 @@ async fn wallet_backfill_loop_abandons_malformed_warm_gap_before_delivering_tail
         request.contains(r#""fromBlock":"0x6a""#) && request.contains(r#""toBlock":"0x6e""#)
     }));
 
-    service.unregister_wallet(&registered).await;
+    service.unregister_wallet(&registered).await.unwrap();
     cancel.cancel();
     drop(service);
     drop(db);

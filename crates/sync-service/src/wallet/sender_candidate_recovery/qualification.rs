@@ -1,6 +1,6 @@
 //! Qualifying a sender candidate against its public TXID rows and the wallet's UTXOs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::txid_cache::TxidPublicCacheTransaction;
 use crate::types::PublicDataPlaneEpoch;
@@ -16,12 +16,6 @@ use crate::wallet::{
 use super::{
     QualifiedSenderTransaction, SenderCandidatePublicDataFence, SenderCandidateRecoveryReport,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SenderRowQualification {
-    Foreign,
-    WalletAuthored,
-}
 
 async fn refresh_sender_candidate_public_txid_cache(
     request: &OutputPoiRecoveryRequest<'_>,
@@ -173,30 +167,100 @@ pub(super) fn qualify_sender_candidate(
     scan_keys: &railgun_wallet::scan::WalletScanKeys,
     rows: Vec<PublicTxidTransaction>,
 ) -> Result<Option<Vec<QualifiedSenderTransaction>>, ()> {
-    if candidate.validate().is_err() || rows.is_empty() {
-        return Ok(None);
+    SenderInputs::new(wallet_utxos, scan_keys.nullifying_key).qualify(candidate, rows)
+}
+
+/// Snapshot-local lookup. Unlike recovery of spent outputs, qualification also
+/// needs to reject unspent matches and ambiguous positions, even in foreign rows.
+pub(super) struct SenderInputs<'a> {
+    pub(super) snapshot: &'a [WalletUtxo],
+    nullifying_key: U256,
+    trees: HashMap<u32, HashMap<U256, Option<&'a WalletUtxo>>>,
+}
+
+impl<'a> SenderInputs<'a> {
+    pub(super) fn new(snapshot: &'a [WalletUtxo], nullifying_key: U256) -> Self {
+        Self {
+            snapshot,
+            nullifying_key,
+            trees: HashMap::new(),
+        }
     }
-    let mut qualifier = SenderCandidateQualifier {
-        candidate,
-        wallet_utxos,
-        scan_keys,
-        qualified: Vec::new(),
-        consumed_outputs: BTreeSet::new(),
-        consumed_spends: BTreeSet::new(),
-        qualified_nullifiers: BTreeSet::new(),
-    };
-    for row in rows {
-        qualifier.add_row(row)?;
+
+    fn tree(&mut self, tree: u32) -> &HashMap<U256, Option<&'a WalletUtxo>> {
+        self.trees.entry(tree).or_insert_with(|| {
+            let mut index = HashMap::new();
+            for note in self.snapshot.iter().filter(|note| note.utxo.tree == tree) {
+                index
+                    .entry(note.utxo.nullifier(self.nullifying_key))
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(note));
+            }
+            index
+        })
     }
-    Ok(qualifier.finish())
+
+    pub(super) fn qualify(
+        &mut self,
+        candidate: &SenderTransactionCandidate,
+        rows: Vec<PublicTxidTransaction>,
+    ) -> Result<Option<Vec<QualifiedSenderTransaction>>, ()> {
+        if candidate.validate().is_err() || rows.is_empty() {
+            return Ok(None);
+        }
+        let mut qualifier = SenderCandidateQualifier {
+            candidate,
+            qualified: Vec::new(),
+            consumed_outputs: BTreeSet::new(),
+            consumed_spends: BTreeSet::new(),
+            qualified_nullifiers: BTreeSet::new(),
+        };
+        for row in rows {
+            qualifier.add_row(row, self)?;
+        }
+        Ok(qualifier.finish())
+    }
+
+    /// An empty result means the entire row is foreign. Partial matches fail closed.
+    pub(super) fn resolve(
+        &mut self,
+        candidate: &SenderTransactionCandidate,
+        row: &PublicTxidTransaction,
+    ) -> Result<Vec<SenderTransactionCandidateSpend>, ()> {
+        let tree = self.tree(u32::try_from(row.transaction.utxo_tree_in).map_err(|_| ())?);
+        let mut nullifiers = BTreeSet::new();
+        let mut spends = Vec::new();
+        for nullifier in &row.transaction.nullifiers {
+            if !nullifiers.insert(*nullifier) {
+                return Err(());
+            }
+            let Some(entry) = tree.get(nullifier) else {
+                continue;
+            };
+            let note = entry.ok_or(())?;
+            let spend = SenderTransactionCandidateSpend {
+                tree: note.utxo.tree,
+                position: note.utxo.position,
+                commitment: note.utxo.poi.commitment,
+            };
+            if note.spent.as_ref() != Some(&candidate.source)
+                || !candidate.wallet_spends.contains(&spend)
+            {
+                return Err(());
+            }
+            spends.push(spend);
+        }
+        if !spends.is_empty() && spends.len() != row.transaction.nullifiers.len() {
+            return Err(());
+        }
+        Ok(spends)
+    }
 }
 
 /// The rows of one candidate qualified so far, and the wallet spends and candidate outputs they
 /// consumed.
 struct SenderCandidateQualifier<'q> {
     candidate: &'q SenderTransactionCandidate,
-    wallet_utxos: &'q [WalletUtxo],
-    scan_keys: &'q railgun_wallet::scan::WalletScanKeys,
     qualified: Vec<QualifiedSenderTransaction>,
     consumed_outputs: BTreeSet<(u32, u64, FixedBytes<32>)>,
     consumed_spends: BTreeSet<SenderTransactionCandidateSpend>,
@@ -206,10 +270,14 @@ struct SenderCandidateQualifier<'q> {
 impl SenderCandidateQualifier<'_> {
     /// Qualify one public row. A row without wallet inputs is skipped; a row that does not match
     /// the candidate is an error.
-    fn add_row(&mut self, row: PublicTxidTransaction) -> Result<(), ()> {
-        match qualify_sender_row_inputs(self.candidate, self.wallet_utxos, self.scan_keys, &row)? {
-            SenderRowQualification::Foreign => return Ok(()),
-            SenderRowQualification::WalletAuthored => {}
+    fn add_row(
+        &mut self,
+        row: PublicTxidTransaction,
+        inputs: &mut SenderInputs<'_>,
+    ) -> Result<(), ()> {
+        let spends = inputs.resolve(self.candidate, &row)?;
+        if spends.is_empty() {
+            return Ok(());
         }
         let transaction = &row.transaction;
         // No block number check: a cached row can keep the old one after a reorg re-mines it.
@@ -218,7 +286,12 @@ impl SenderCandidateQualifier<'_> {
         {
             return Err(());
         }
-        self.consume_inputs(transaction)?;
+        for nullifier in &transaction.nullifiers {
+            if !self.qualified_nullifiers.insert(*nullifier) {
+                return Err(());
+            }
+        }
+        self.consumed_spends.extend(spends);
         let private_output_count = transaction
             .commitments
             .len()
@@ -238,31 +311,6 @@ impl SenderCandidateQualifier<'_> {
             outputs,
             output_notes,
         });
-        Ok(())
-    }
-
-    /// Record the wallet spends of `transaction`. Each nullifier must be new to the candidate and
-    /// belong to a wallet UTXO.
-    fn consume_inputs(&mut self, transaction: &TxidPublicCacheTransaction) -> Result<(), ()> {
-        for nullifier in &transaction.nullifiers {
-            if !self.qualified_nullifiers.insert(*nullifier) {
-                return Err(());
-            }
-            let input = self
-                .wallet_utxos
-                .iter()
-                .find(|wallet_utxo| {
-                    u64::from(wallet_utxo.utxo.tree) == transaction.utxo_tree_in
-                        && wallet_utxo.utxo.nullifier(self.scan_keys.nullifying_key) == *nullifier
-                })
-                .ok_or(())?;
-            self.consumed_spends
-                .insert(SenderTransactionCandidateSpend {
-                    tree: input.utxo.tree,
-                    position: input.utxo.position,
-                    commitment: input.utxo.poi.commitment,
-                });
-        }
         Ok(())
     }
 
@@ -338,54 +386,5 @@ impl SenderCandidateQualifier<'_> {
                 && !consumed_outputs.contains(&(output.tree, output.position, output.commitment))
         });
         (!uncovered_output).then_some(qualified)
-    }
-}
-
-pub(super) fn qualify_sender_row_inputs(
-    candidate: &SenderTransactionCandidate,
-    wallet_utxos: &[WalletUtxo],
-    scan_keys: &railgun_wallet::scan::WalletScanKeys,
-    row: &PublicTxidTransaction,
-) -> Result<SenderRowQualification, ()> {
-    let input_tree = u32::try_from(row.transaction.utxo_tree_in).map_err(|_| ())?;
-    let mut nullifiers = BTreeSet::new();
-    let mut resolved = 0;
-    for nullifier in &row.transaction.nullifiers {
-        if !nullifiers.insert(*nullifier) {
-            return Err(());
-        }
-        let matches = wallet_utxos
-            .iter()
-            .filter(|wallet_utxo| {
-                wallet_utxo.utxo.tree == input_tree
-                    && wallet_utxo.utxo.nullifier(scan_keys.nullifying_key) == *nullifier
-            })
-            .collect::<Vec<_>>();
-        if matches.is_empty() {
-            continue;
-        }
-        if matches.len() != 1 {
-            return Err(());
-        }
-        let wallet_utxo = matches[0];
-        if wallet_utxo.spent.as_ref() != Some(&candidate.source)
-            || !candidate
-                .wallet_spends
-                .contains(&SenderTransactionCandidateSpend {
-                    tree: wallet_utxo.utxo.tree,
-                    position: wallet_utxo.utxo.position,
-                    commitment: wallet_utxo.utxo.poi.commitment,
-                })
-        {
-            return Err(());
-        }
-        resolved += 1;
-    }
-    if resolved == 0 {
-        Ok(SenderRowQualification::Foreign)
-    } else if resolved == row.transaction.nullifiers.len() && resolved > 0 {
-        Ok(SenderRowQualification::WalletAuthored)
-    } else {
-        Err(())
     }
 }

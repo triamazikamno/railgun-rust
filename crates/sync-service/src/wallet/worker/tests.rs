@@ -626,6 +626,7 @@ fn wallet_config() -> WalletConfig {
         spending_public_key: None,
         progress_tx: None,
         cache_store: None,
+        proof_maintenance: true,
         poi_recovery_prover: None,
         use_indexed_wallet_catch_up: true,
     }

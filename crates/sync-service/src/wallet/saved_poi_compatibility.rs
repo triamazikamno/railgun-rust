@@ -189,7 +189,7 @@ pub(super) async fn reconstruct_incompatible_sender_candidates(
         .cache_store
         .list_pending_output_poi_contexts(request.cfg.chain.chain_id, &request.cfg.cache_key)?;
     let mut sources = BTreeSet::new();
-    let mut unresolved_outputs = BTreeSet::new();
+    let mut report = super::SenderCandidateRecoveryReport::default();
     for record in &records {
         let retained_active = record
             .list_keys()
@@ -227,27 +227,24 @@ pub(super) async fn reconstruct_incompatible_sender_candidates(
                 observation.tx_hash,
                 observation.block_timestamp,
             ));
-            unresolved_outputs.insert(record.output_commitment);
+            report.replacement_outputs.insert(record.output_commitment);
         }
     }
     if sources.is_empty() {
-        return Ok(super::SenderCandidateRecoveryReport::default());
+        return Ok(report);
     }
     let existing = request
         .cache_store
         .list_sender_transaction_candidates(request.cfg.chain.chain_id, &request.cfg.cache_key)?;
-    let mut report = super::SenderCandidateRecoveryReport {
-        expected_candidates: existing
-            .iter()
-            .map(|candidate| {
-                candidate
-                    .encode()
-                    .map(|encoded| (candidate.semantic_id(), encoded))
-                    .map_err(|_| super::WalletCacheError::Crypto)
-            })
-            .collect::<Result<_, _>>()?,
-        ..super::SenderCandidateRecoveryReport::default()
-    };
+    report.expected_candidates = existing
+        .iter()
+        .map(|candidate| {
+            candidate
+                .encode()
+                .map(|encoded| (candidate.semantic_id(), encoded))
+                .map_err(|_| super::WalletCacheError::Crypto)
+        })
+        .collect::<Result<_, _>>()?;
     for (block_number, tx_hash, block_timestamp) in sources {
         if request.authority.revalidate().is_err() {
             break;
@@ -282,7 +279,11 @@ pub(super) async fn reconstruct_incompatible_sender_candidates(
         let output_count = u64::try_from(
             expected_group
                 .iter()
-                .filter(|(record, _)| unresolved_outputs.contains(&record.output_commitment))
+                .filter(|(record, _)| {
+                    report
+                        .replacement_outputs
+                        .contains(&record.output_commitment)
+                })
                 .count(),
         )
         .unwrap_or(u64::MAX);

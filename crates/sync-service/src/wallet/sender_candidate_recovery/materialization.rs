@@ -26,6 +26,7 @@ use super::unshield::sender_unshield_railgun_txid;
 use super::{QualifiedSenderTransaction, SenderCandidateCurrency, sender_candidate_still_current};
 
 pub(super) struct PreparedSenderCandidateMaterialization {
+    valid_by_list: BTreeMap<FixedBytes<32>, BTreeSet<FixedBytes<32>>>,
     pub(super) pending_updates: Vec<PendingOutputPoiContextRecord>,
     pub(super) recovery_updates: Vec<OutputPoiRecoveryRecord>,
     pub(super) owned_substitutes: Vec<ExpectedWalletOutput>,
@@ -38,6 +39,25 @@ pub(super) struct PreparedSenderCandidateMaterialization {
     pub(super) external_valid_substitutes: Vec<Utxo>,
     /// Proofs of rows in the requested unshield work, reused for their unshield submission.
     pub(super) unshield_proofs: BTreeMap<FixedBytes<32>, (u64, PreTransactionPoiMap)>,
+}
+
+impl PreparedSenderCandidateMaterialization {
+    pub(super) fn change_evidence(
+        &self,
+        request: &OutputPoiRecoveryRequest<'_>,
+        candidate: &SenderTransactionCandidate,
+        fence: &super::SenderCandidatePublicDataFence,
+    ) -> Option<SenderTransactionCandidate> {
+        super::change_evidence_after_materialization(
+            candidate,
+            request.wallet_utxos,
+            request.cfg,
+            fence,
+            request.active_list_keys,
+            &self.valid_by_list,
+            &self.owned_substitutes,
+        )
+    }
 }
 
 pub(super) struct ProvedSenderTransaction {
@@ -275,6 +295,7 @@ impl SenderCandidateProver<'_> {
             return Ok(None);
         };
         Ok(Some(PreparedSenderCandidateMaterialization {
+            valid_by_list: records.valid_by_list,
             pending_updates: records.pending_updates,
             recovery_updates: records.recovery_updates,
             owned_substitutes: records.owned_substitutes,

@@ -78,6 +78,7 @@ impl ReorgedSends {
         let runtime = test_artifact_poi_runtime_with_fallback(node_url.clone());
         Box::pin(materialize_sender_transaction_candidates(
             SenderCandidateRecoveryRequest {
+                replacement_outputs: BTreeSet::new(),
                 output_recovery: OutputPoiRecoveryRequest {
                     authority: &authority,
                     db: self.db.as_ref(),

@@ -225,73 +225,73 @@ pub(in crate::wallet) async fn verify_submitted_pending_output_pois_with_config_
         );
         return PendingOutputPoiVerificationOutcome::default();
     }
-    match poi_runtime {
-        WalletPoiRuntime::IndexedArtifacts { .. } => {
-            let key = PublicPoiCorpusKey::wallet_default(cfg.chain.chain_id);
-            if public_data_plane
-                .poi_corpus_ready_for_lists(key.clone(), active_list_keys)
-                .await
-            {
-                let Ok(corpus) = public_data_plane.ensure_poi_corpus(key).await else {
-                    warn!(
-                        chain_id = cfg.chain.chain_id,
-                        "artifact POI corpus unavailable"
-                    );
-                    return PendingOutputPoiVerificationOutcome::default();
-                };
-                let reader = corpus.status_reader();
-                let local_reconciled = reconcile_pending_output_poi_local_statuses(
-                    authority,
-                    &reader,
-                    db,
-                    cfg,
-                    cache_store,
-                    active_list_keys,
-                )
-                .await;
-                let mut remaining = verify_submitted_pending_output_pois_inner(
-                    authority,
-                    AuthorizedPoiStatusSource::Local(&reader),
-                    db,
-                    cfg,
-                    cache_store,
-                    active_list_keys,
-                )
-                .await;
-                remaining.completed += local_reconciled.completed;
-                remaining.pending += local_reconciled.pending;
-                remaining.errors += local_reconciled.errors;
-                remaining
-            } else if poi_runtime.wallet_read_fallback_enabled() {
-                verify_submitted_pending_output_pois_inner(
-                    authority,
-                    AuthorizedPoiStatusSource::Remote(private_poi),
-                    db,
-                    cfg,
-                    cache_store,
-                    active_list_keys,
-                )
-                .await
-            } else {
+    if !cfg.proof_maintenance {
+        // Only exact owned Valid evidence may reconcile a context without a
+        // dedicated status read, even when it has a submission receipt.
+        return verify_submitted_pending_output_pois_impl(
+            authority,
+            None,
+            db,
+            cfg,
+            cache_store,
+            active_list_keys,
+        )
+        .await;
+    }
+    if poi_runtime.is_indexed_artifacts() {
+        let key = PublicPoiCorpusKey::wallet_default(cfg.chain.chain_id);
+        if public_data_plane
+            .poi_corpus_ready_for_lists(key.clone(), active_list_keys)
+            .await
+        {
+            let Ok(corpus) = public_data_plane.ensure_poi_corpus(key).await else {
                 warn!(
                     chain_id = cfg.chain.chain_id,
-                    "artifact POI local cache unavailable; skipping submitted pending output POI verification"
+                    "artifact POI corpus unavailable"
                 );
-                PendingOutputPoiVerificationOutcome::default()
-            }
-        }
-        WalletPoiRuntime::PoiProxy { .. } => {
-            verify_submitted_pending_output_pois_inner(
+                return PendingOutputPoiVerificationOutcome::default();
+            };
+            let reader = corpus.status_reader();
+            let local_reconciled = reconcile_pending_output_poi_local_statuses(
                 authority,
-                AuthorizedPoiStatusSource::Remote(private_poi),
+                &reader,
                 db,
                 cfg,
                 cache_store,
                 active_list_keys,
             )
-            .await
+            .await;
+            let mut remaining = verify_submitted_pending_output_pois_inner(
+                authority,
+                AuthorizedPoiStatusSource::Local(&reader),
+                db,
+                cfg,
+                cache_store,
+                active_list_keys,
+            )
+            .await;
+            remaining.completed += local_reconciled.completed;
+            remaining.pending += local_reconciled.pending;
+            remaining.errors += local_reconciled.errors;
+            return remaining;
+        }
+        if !poi_runtime.wallet_read_fallback_enabled() {
+            warn!(
+                chain_id = cfg.chain.chain_id,
+                "artifact POI local cache unavailable; skipping submitted pending output POI verification"
+            );
+            return PendingOutputPoiVerificationOutcome::default();
         }
     }
+    verify_submitted_pending_output_pois_inner(
+        authority,
+        AuthorizedPoiStatusSource::Remote(private_poi),
+        db,
+        cfg,
+        cache_store,
+        active_list_keys,
+    )
+    .await
 }
 
 pub(super) async fn verify_submitted_pending_output_pois_inner(
@@ -304,7 +304,7 @@ pub(super) async fn verify_submitted_pending_output_pois_inner(
 ) -> PendingOutputPoiVerificationOutcome {
     verify_submitted_pending_output_pois_impl(
         authority,
-        &status_source,
+        Some(&status_source),
         db,
         cfg,
         cache_store,
@@ -433,7 +433,7 @@ async fn commit_verified_pending_output_poi_context(
 
 async fn verify_submitted_pending_output_pois_impl(
     authority: &WalletPrivateMutationAuthority<'_>,
-    status_source: &AuthorizedPoiStatusSource<'_>,
+    status_source: Option<&AuthorizedPoiStatusSource<'_>>,
     db: &DbStore,
     cfg: &WalletConfig,
     cache_store: &dyn WalletCacheStore,
@@ -472,7 +472,7 @@ async fn verify_submitted_pending_output_pois_impl(
         let all_lists_submitted = required_list_keys
             .iter()
             .all(|list_key| record.submitted_poi_list_keys.contains(list_key));
-        let evidence = if all_lists_submitted {
+        let evidence = if status_source.is_some() && all_lists_submitted {
             PendingOutputPoiValidationEvidence::SubmittedStatus
         } else if current_output
             .as_ref()
@@ -523,8 +523,10 @@ async fn verify_submitted_pending_output_pois_impl(
         let all_valid = match evidence {
             PendingOutputPoiValidationEvidence::OwnedStatusRefresh => true,
             PendingOutputPoiValidationEvidence::SubmittedStatus => {
-                let Some(identity) = pending_output_poi_submit_identity(&record, observation)
-                else {
+                let (Some(status_source), Some(identity)) = (
+                    status_source,
+                    pending_output_poi_submit_identity(&record, observation),
+                ) else {
                     continue;
                 };
                 let statuses = match read_pending_output_poi_statuses(

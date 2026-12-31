@@ -199,6 +199,11 @@ fn early_jobs_run_one_at_a_time_and_30_seconds_apart() {
 
 #[tokio::test]
 async fn pending_spend_above_the_safe_head_starts_one_early_job_beside_maintenance() {
+    check_early_job(true).await;
+    check_early_job(false).await;
+}
+
+async fn check_early_job(proof_maintenance: bool) {
     let root_dir = temp_db_root("wallet-early-unshield-job");
     let db = Arc::new(
         DbStore::open(DbConfig {
@@ -207,6 +212,7 @@ async fn pending_spend_above_the_safe_head_starts_one_early_job_beside_maintenan
         .expect("open db"),
     );
     let mut cfg = wallet_config();
+    cfg.proof_maintenance = proof_maintenance;
     // A TXID cache refresh needs a source, though here it never gets as far as reading it.
     cfg.quick_sync_endpoint = Some(Url::parse("http://127.0.0.1:1").expect("quick sync URL"));
     let public_data_plane = test_public_data_plane_with_poi_service(&db);
@@ -258,16 +264,35 @@ async fn pending_spend_above_the_safe_head_starts_one_early_job_beside_maintenan
     .await
     .expect("startup maintenance ends")
     .expect("wallet worker runs");
+    check_overlay_jobs(&handle, &forest, &routes, &notes, proof_maintenance).await;
+    cancel.cancel();
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+async fn check_overlay_jobs(
+    handle: &WalletHandle,
+    forest: &Arc<RwLock<MerkleForest>>,
+    routes: &RecordingRoutes,
+    notes: &[WalletUtxo],
+    proof_maintenance: bool,
+) {
     let workflow_status = *handle.observation().ppoi_workflow_status();
     // This test and the actor hold the forest, and so does each running maintenance or early job.
-    let running_jobs = || Arc::strong_count(&forest) - 2;
+    let running_jobs = || Arc::strong_count(forest) - 2;
     assert_eq!(running_jobs(), 0);
 
-    publish_spends(&handle, None, &[(&notes[0], source(1_001, 0xaa))]).await;
+    publish_spends(handle, None, &[(&notes[0], source(1_001, 0xaa))]).await;
     assert_eq!(running_jobs(), 0, "early unshields are off");
 
     // The job refreshes the TXID cache over a route of its own, which the closed gate holds.
-    publish_spends(&handle, Some(1_000), &[(&notes[0], source(1_001, 0xab))]).await;
+    publish_spends(handle, Some(1_000), &[(&notes[0], source(1_001, 0xab))]).await;
+    if !proof_maintenance {
+        run_forced_maintenance(handle).await;
+        assert_eq!(running_jobs(), 0);
+        assert_eq!(routes.opens(), 0);
+        return;
+    }
     tokio::time::timeout(Duration::from_secs(5), async {
         while routes.opens() != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -277,14 +302,14 @@ async fn pending_spend_above_the_safe_head_starts_one_early_job_beside_maintenan
     .expect("the job uses the chain's isolated routes");
     assert_eq!(running_jobs(), 1);
 
-    run_forced_maintenance(&handle).await;
+    run_forced_maintenance(handle).await;
     assert_eq!(running_jobs(), 1, "maintenance ran beside the early job");
     assert_eq!(
         *handle.observation().ppoi_workflow_status(),
         workflow_status
     );
     publish_spends(
-        &handle,
+        handle,
         Some(1_000),
         &[
             (&notes[0], source(1_001, 0xab)),
@@ -294,8 +319,4 @@ async fn pending_spend_above_the_safe_head_starts_one_early_job_beside_maintenan
     .await;
     assert_eq!(running_jobs(), 1, "one early job at a time");
     assert_eq!(routes.opens(), 1);
-
-    cancel.cancel();
-    drop(db);
-    fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }

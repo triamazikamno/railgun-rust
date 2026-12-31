@@ -621,10 +621,77 @@ async fn sender_materialization_consumes_exact_covered_and_mixed_candidates_with
     }
 }
 
+/// Keep a real wallet-owned change output in the same public row as the external
+/// payment. The saved proof stands in for the pending payment at the actor boundary.
+async fn sender_materialization_with_change(
+    store: &Arc<DbStore>,
+) -> SenderMaterializationTestFixture {
+    let filename = "ppoi_3x3_two_outputs.json";
+    let mut group = saved_poi_migration_tests::migration_group(filename, "sender-change");
+    let output = &group.outputs[1];
+    let change = Utxo::new(
+        Note::new_change(
+            group.cfg.scan_keys.master_public_key,
+            output.token_address(),
+            output.note.value,
+            output.note.random,
+        ),
+        output.tree,
+        output.position,
+        output.source.clone(),
+        UtxoCommitmentKind::Transact,
+    );
+    group.candidate.outputs[1].commitment = change.poi.commitment;
+    group.candidate.outputs[1].note = Some(change.note.clone());
+    group.outputs[1] = change;
+    store
+        .put_opaque_wallet_private_row(
+            &group.candidate.namespace(),
+            WalletPrivateRecordKind::SenderTransactionCandidate,
+            &OpaqueWalletPrivateRow {
+                row_id: group.candidate.row_identity(),
+                payload: group.candidate.encode().unwrap(),
+            },
+        )
+        .unwrap();
+    let plane = ChainPublicDataPlane::new(Arc::clone(store), Arc::new(AtomicU64::new(0)));
+    let fence = saved_poi_migration_tests::seed_migration_public_rows(
+        &plane,
+        &group,
+        filename,
+        U256::from(1),
+        false,
+    )
+    .await;
+    let mut recovery = output_poi_recovery_record(
+        group.cfg.chain.chain_id,
+        &group.cfg.cache_key,
+        group.outputs[0].poi.commitment,
+        OutputPoiRecoveryStatus::Recoverable,
+        None,
+    );
+    recovery.source_tx_hash = group.candidate.source.tx_hash;
+    SenderMaterializationTestFixture {
+        cfg: group.cfg,
+        candidate: group.candidate,
+        input: group.input,
+        pending: vec![group.pending.remove(0)],
+        recoveries: vec![recovery],
+        fence,
+    }
+}
+
 #[tokio::test]
 async fn sender_materialization_persists_only_external_output_and_requires_exact_owned_substitute()
 {
-    for case in ["exact", "missing", "duplicate", "changed", "spent"] {
+    for case in [
+        "exact",
+        "change",
+        "missing",
+        "duplicate",
+        "changed",
+        "spent",
+    ] {
         let root_dir = temp_db_root();
         let store = Arc::new(
             DbStore::open(DbConfig {
@@ -632,12 +699,16 @@ async fn sender_materialization_persists_only_external_output_and_requires_exact
             })
             .expect("open db"),
         );
-        let fixture = sender_materialization_test_fixture(
-            &store,
-            &format!("sender-materialization-owned-{case}"),
-            2,
-        )
-        .await;
+        let fixture = if case == "change" {
+            sender_materialization_with_change(&store).await
+        } else {
+            sender_materialization_test_fixture(
+                &store,
+                &format!("sender-materialization-owned-{case}"),
+                2,
+            )
+            .await
+        };
         let owned_candidate_output = &fixture.candidate.outputs[1];
         let mut owned = WalletUtxo::new(Utxo::new(
             owned_candidate_output
@@ -702,7 +773,7 @@ async fn sender_materialization_persists_only_external_output_and_requires_exact
 
         assert_eq!(
             outcome,
-            if case == "exact" {
+            if matches!(case, "exact" | "change") {
                 PoiPrivateApplyOutcome::Applied {
                     utxo_changed: false,
                 }
@@ -730,14 +801,14 @@ async fn sender_materialization_persists_only_external_output_and_requires_exact
                 )
                 .expect("load external context")
                 .is_some(),
-            case == "exact"
+            matches!(case, "exact" | "change")
         );
         assert!(
             store
                 .get_pending_output_poi_context(
                     fixture.cfg.chain.chain_id,
                     &fixture.cfg.cache_key,
-                    &fixture.pending[1].output_commitment,
+                    &owned_candidate_output.commitment,
                 )
                 .expect("load owned context")
                 .is_none()

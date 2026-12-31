@@ -509,7 +509,7 @@ async fn wallet_startup_hedge_failure_logs_omit_endpoint_url() {
     })
     .await;
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(guard);
 

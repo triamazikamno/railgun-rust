@@ -62,7 +62,7 @@ async fn wallet_startup_reuses_recent_rows_before_short_tail_hedge() {
         .expect("wallet readiness succeeded");
 
     assert_eq!(handle.last_scanned(), Some(110));
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);
@@ -119,7 +119,7 @@ async fn wallet_startup_replays_empty_coverage_endpoint_hash_to_checkpoint() {
     assert_eq!(checkpoint.last_scanned_block, 110);
     assert_eq!(checkpoint.last_scanned_block_hash, Some([0x44; 32]));
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);
@@ -157,7 +157,7 @@ async fn stalled_amount_statistics_refresh_leaves_wallet_readiness_unchanged() {
         service.amount_statistics_status(SystemTime::now()),
         AmountStatisticsStatus::NotYetAvailable
     );
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     stalled.remove();
@@ -185,7 +185,7 @@ async fn stalled_site_list_refresh_leaves_wallet_readiness_unchanged() {
     let _handle = wallet_ready_over_recorded_coverage(&service, &stalled.rpc.url).await;
 
     assert!(manager.site_lists().borrow().is_empty());
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     manager.shutdown().await;
     drop(service);
     drop(manager);
@@ -383,7 +383,7 @@ async fn indexed_disabled_short_startup_warms_and_reuses_full_rpc_window() {
         "warming does not move the wallet cursor"
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
 
     let mut second_cfg = test_wallet_config(&scope, rpc.url.clone());
     second_cfg.cache_key = test_cache_key("wallet-b");
@@ -413,7 +413,7 @@ async fn indexed_disabled_short_startup_warms_and_reuses_full_rpc_window() {
         rpc.drain_request_bodies().is_empty(),
         "replacement wallet must not issue another RPC request"
     );
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);
@@ -492,7 +492,7 @@ async fn wallet_startup_reuses_sliding_cached_prefix_and_retains_new_tail() {
         "delivery precedes warming of the pre-cursor blocks"
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.safe_head_tx.send_replace(111);
 
     let mut second_cfg = test_wallet_config(&scope, rpc.url.clone());
@@ -533,7 +533,7 @@ async fn wallet_startup_reuses_sliding_cached_prefix_and_retains_new_tail() {
     assert!(second_get_logs.contains(r#""fromBlock":"0x6f""#));
     assert!(second_get_logs.contains(r#""toBlock":"0x6f""#));
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
 
     let mut third_cfg = test_wallet_config(&scope, rpc.url.clone());
     third_cfg.cache_key = test_cache_key("sliding-wallet-a");
@@ -554,7 +554,7 @@ async fn wallet_startup_reuses_sliding_cached_prefix_and_retains_new_tail() {
         "switching back at the same target must not issue another RPC request"
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);
@@ -658,7 +658,7 @@ async fn wallet_startup_fetches_cursor_gap_before_cached_suffix_then_warms_prefi
             .is_some()
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);
@@ -775,7 +775,7 @@ async fn historical_catch_up_delivers_captured_suffix_after_cache_eviction() {
         "captured suffix delivery must not refetch the evicted range through RPC"
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(public_data_plane);
@@ -1289,7 +1289,7 @@ async fn multi_page_squid_winner_aborts_blocked_rpc_loser_before_publication() {
         }));
     }
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     let mut second_cfg = test_wallet_config(&scope, squid.url.clone());
     second_cfg.cache_key = test_cache_key("hedge-isolation-wallet-b");
     second_cfg.start_block = Some(101);
@@ -1332,7 +1332,7 @@ async fn multi_page_squid_winner_aborts_blocked_rpc_loser_before_publication() {
     assert!(rpc.requests.try_recv().is_err());
     assert!(squid.requests.try_recv().is_err());
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);
@@ -1430,7 +1430,7 @@ async fn failed_short_startup_hedge_uses_artifact_chunk_spanning_cursor_and_reus
         "chunk rows before the cursor are neither delivered nor recorded"
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
 
     let mut second_cfg = test_wallet_config(&scope, squid.url.clone());
     second_cfg.cache_key = test_cache_key("artifact-fallback-wallet-b");
@@ -1462,7 +1462,7 @@ async fn failed_short_startup_hedge_uses_artifact_chunk_spanning_cursor_and_reus
     assert_eq!(rpc.drain_request_bodies(), [] as [serde_json::Value; 0]);
     assert!(squid.requests.try_recv().is_err());
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);
@@ -1623,7 +1623,7 @@ async fn artifact_poi_corpus_survives_wallet_scope_replacement() {
         .await
         .expect("first POI corpus")
         .local_caches();
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
 
     let second = service
         .register_wallet(cfg.clone())
@@ -1634,7 +1634,7 @@ async fn artifact_poi_corpus_survives_wallet_scope_replacement() {
         .await
         .expect("second POI corpus")
         .local_caches();
-    service.unregister_wallet(&first).await;
+    service.unregister_wallet(&first).await.unwrap();
 
     assert_ne!(first.actor_id(), second.actor_id());
     assert!(first_corpus.ptr_eq(&second_corpus));
@@ -1646,7 +1646,7 @@ async fn artifact_poi_corpus_survives_wallet_scope_replacement() {
             .actor_id(),
         second.actor_id()
     );
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
@@ -2144,7 +2144,7 @@ async fn short_startup_with_indexed_sources_behind_cursor_delivers_from_rpc_afte
     );
     service.safe_head_tx.send_replace(110);
     spawn_backfill_loop(
-        Arc::clone(&service),
+        &service,
         backfill_rx,
         rpcs,
         None,
@@ -2215,7 +2215,7 @@ async fn short_startup_with_indexed_sources_behind_cursor_delivers_from_rpc_afte
         Some(106)
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(artifact_source.server);
@@ -2325,7 +2325,7 @@ async fn short_startup_squid_tail_below_cursor_starts_at_delivery_boundary() {
          the prefix is fetched by the warm after delivery"
     );
 
-    service.unregister_all_wallets().await;
+    service.unregister_all_wallets().await.unwrap();
     service.shutdown().await;
     drop(service);
     drop(db);

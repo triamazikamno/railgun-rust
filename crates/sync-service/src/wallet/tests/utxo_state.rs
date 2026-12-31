@@ -346,6 +346,7 @@ async fn wallet_handle_manual_poi_refresh_sends_forced_recovery_request() {
         observation_rx,
         rev_rx,
         poi_refreshing_rx,
+        ppoi_submissions: watch::Sender::new(0),
         indexed_catch_up_rx,
         pending_overlay_tx,
         private_request_tx,

@@ -71,36 +71,11 @@ pub(in crate::wallet) fn wallet_ppoi_workflow_status_after_mutations(
         ..WalletPpoiWorkflowStatus::default()
     };
     let mut submissions = Vec::new();
-    for candidate in candidates.values() {
-        if let Some(unshield) = &candidate.unshield {
-            status.awaiting_recovery = status
-                .awaiting_recovery
-                .saturating_add(u64::try_from(unshield.railgun_txids.len()).unwrap_or(u64::MAX));
-            if unshield.outputs_handed_off {
-                continue;
-            }
-        }
-        let mut has_unknown_output = false;
-        let mut all_outputs_owned = true;
-        for output in &candidate.outputs {
-            let Some(note) = output.note.as_ref() else {
-                has_unknown_output = true;
-                continue;
-            };
-            if note.npk
-                != railgun_wallet::Note::npk_for(cfg.scan_keys.master_public_key, note.random)
-            {
-                all_outputs_owned = false;
-                if !contexts.contains_key(&output.commitment) {
-                    status.awaiting_recovery = status.awaiting_recovery.saturating_add(1);
-                }
-            }
-        }
-        // An unqualified candidate with no external output, such as a self-paid partial
-        // unshield with only owned change, still represents unresolved work.
-        if has_unknown_output || (candidate.unshield.is_none() && all_outputs_owned) {
-            status.awaiting_recovery = status.awaiting_recovery.saturating_add(1);
-        }
+    let candidate_count = unresolved_sender_work(&candidates, &contexts, cfg);
+    if cfg.proof_maintenance {
+        status.awaiting_recovery = candidate_count;
+    } else {
+        status.unchecked = candidate_count;
     }
     for context in contexts.values() {
         let Some(observation) = context.observation.as_ref() else {
@@ -145,7 +120,9 @@ pub(in crate::wallet) fn wallet_ppoi_workflow_status_after_mutations(
         if context.output_role == PendingOutputPoiRole::Change {
             continue;
         }
-        if context.terminal_error.is_some() || recovery_needs_attention {
+        if !cfg.proof_maintenance {
+            status.unchecked = status.unchecked.saturating_add(1);
+        } else if context.terminal_error.is_some() || recovery_needs_attention {
             status.needs_attention = status.needs_attention.saturating_add(1);
         } else if !matching_valid_recovery
             && !saved_pending_context_is_compatible(context, &required_active_lists)
@@ -165,6 +142,48 @@ pub(in crate::wallet) fn wallet_ppoi_workflow_status_after_mutations(
         status,
         submissions: Arc::from(submissions),
     })
+}
+
+fn unresolved_sender_work(
+    candidates: &BTreeMap<FixedBytes<32>, SenderTransactionCandidate>,
+    contexts: &BTreeMap<FixedBytes<32>, PendingOutputPoiContextRecord>,
+    cfg: &WalletConfig,
+) -> u64 {
+    let mut count = 0_u64;
+    for candidate in candidates.values() {
+        if let Some(unshield) = &candidate.unshield {
+            count = count
+                .saturating_add(u64::try_from(unshield.railgun_txids.len()).unwrap_or(u64::MAX));
+            if unshield.outputs_handed_off {
+                continue;
+            }
+        }
+        if candidate.change_evidence_only {
+            continue;
+        }
+        let mut has_unknown_output = false;
+        let mut all_outputs_owned = true;
+        for output in &candidate.outputs {
+            let Some(note) = output.note.as_ref() else {
+                has_unknown_output = true;
+                continue;
+            };
+            if note.npk
+                != railgun_wallet::Note::npk_for(cfg.scan_keys.master_public_key, note.random)
+            {
+                all_outputs_owned = false;
+                if !contexts.contains_key(&output.commitment) {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        // An unqualified candidate with no external output, such as a self-paid partial
+        // unshield with only owned change, still represents unresolved work.
+        if has_unknown_output || (candidate.unshield.is_none() && all_outputs_owned) {
+            count = count.saturating_add(1);
+        }
+    }
+    count
 }
 
 pub(super) fn wallet_ppoi_workflow_status_after_validation(

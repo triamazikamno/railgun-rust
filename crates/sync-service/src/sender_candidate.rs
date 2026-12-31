@@ -34,6 +34,9 @@ pub struct SenderTransactionCandidate {
     pub wallet_spends: Vec<SenderTransactionCandidateSpend>,
     pub outputs: Vec<SenderTransactionCandidateOutput>,
     pub unshield: Option<SenderTransactionCandidateUnshield>,
+    /// All outgoing work has completed or moved to pending contexts. Only
+    /// reconstruction of an unspent sibling still needs these notes.
+    pub change_evidence_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,15 +82,27 @@ impl SenderTransactionCandidate {
             wallet_spends,
             outputs,
             unshield: None,
+            change_evidence_only: false,
         };
         record.validate()?;
         Ok(record)
+    }
+
+    pub(crate) fn change_evidence(&self) -> Self {
+        Self {
+            unshield: None,
+            change_evidence_only: true,
+            ..self.clone()
+        }
     }
 
     pub fn with_unshield(
         mut self,
         unshield: Option<SenderTransactionCandidateUnshield>,
     ) -> Result<Self, SenderTransactionCandidateError> {
+        if unshield.is_some() {
+            self.change_evidence_only = false;
+        }
         self.unshield = unshield;
         self.validate()?;
         Ok(self)
@@ -196,6 +211,8 @@ struct CandidateWire {
     wallet_spends: Vec<SpendWire>,
     outputs: Vec<OutputWire>,
     unshield: Option<UnshieldWire>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    change_evidence_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -238,6 +255,7 @@ impl From<&SenderTransactionCandidate> for CandidateWire {
     fn from(record: &SenderTransactionCandidate) -> Self {
         Self {
             format_version: record.format_version,
+            change_evidence_only: record.change_evidence_only,
             chain_id: record.chain_id,
             wallet_id: record.wallet_id.clone(),
             source: SourceWire {
@@ -283,6 +301,7 @@ impl TryFrom<CandidateWire> for SenderTransactionCandidate {
     fn try_from(wire: CandidateWire) -> Result<Self, Self::Error> {
         Ok(Self {
             format_version: wire.format_version,
+            change_evidence_only: wire.change_evidence_only,
             chain_id: wire.chain_id,
             wallet_id: wire.wallet_id,
             source: UtxoSource {

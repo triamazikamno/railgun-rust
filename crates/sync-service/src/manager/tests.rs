@@ -60,6 +60,32 @@ async fn manager_ownership_is_exclusive_and_released_by_shutdown() {
     fs::remove_dir_all(root).expect("remove manager ownership db");
 }
 
+fn tracked_job_wallet_config(contract: Address) -> WalletConfig {
+    WalletConfig {
+        chain: ChainKey {
+            chain_id: 1,
+            contract,
+        },
+        cache_key: local_db::WalletCacheKey::from_opaque_bytes(b"tracked-poi-job")
+            .expect("wallet cache key"),
+        start_block: Some(0),
+        sync_to_block: None,
+        quick_sync_endpoint: None,
+        scan_keys: broadcaster_core::crypto::railgun::ViewingKeyData {
+            viewing_private_key: [0u8; 32],
+            viewing_public_key: [0u8; 32],
+            nullifying_key: alloy::primitives::U256::ZERO,
+            master_public_key: alloy::primitives::U256::ZERO,
+        },
+        spending_public_key: None,
+        progress_tx: None,
+        cache_store: None,
+        proof_maintenance: true,
+        poi_recovery_prover: None,
+        use_indexed_wallet_catch_up: false,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manager_shutdown_aborts_pending_wallet_poi_jobs_before_releasing_ownership() {
     let (db, root) = test_db("manager-tracked-poi-job");
@@ -71,28 +97,7 @@ async fn manager_shutdown_aborts_pending_wallet_poi_jobs_before_releasing_owners
         .await
         .expect("add chain");
     let wallet = service
-        .register_wallet(WalletConfig {
-            chain: ChainKey {
-                chain_id: 1,
-                contract,
-            },
-            cache_key: local_db::WalletCacheKey::from_opaque_bytes(b"tracked-poi-job")
-                .expect("wallet cache key"),
-            start_block: Some(0),
-            sync_to_block: None,
-            quick_sync_endpoint: None,
-            scan_keys: broadcaster_core::crypto::railgun::ViewingKeyData {
-                viewing_private_key: [0u8; 32],
-                viewing_public_key: [0u8; 32],
-                nullifying_key: alloy::primitives::U256::ZERO,
-                master_public_key: alloy::primitives::U256::ZERO,
-            },
-            spending_public_key: None,
-            progress_tx: None,
-            cache_store: None,
-            poi_recovery_prover: None,
-            use_indexed_wallet_catch_up: false,
-        })
+        .register_wallet(tracked_job_wallet_config(contract))
         .await
         .expect("register wallet");
     // The job holds a data-plane clone, which carries the manager's runtime lease.

@@ -788,6 +788,135 @@ async fn wallet_scan_commit_discards_spent_pending_context_with_progress() {
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }
 
+fn exact_send_and_full_unshield(
+    keys: &ViewingKeyData,
+    send: &UtxoSource,
+    unshield: &UtxoSource,
+) -> (Vec<WalletUtxo>, WalletLogDelta) {
+    let inputs = [7_u8, 8].map(|position| {
+        WalletUtxo::new(Utxo::new(
+            Note::new_change(
+                keys.master_public_key,
+                Address::ZERO,
+                U256::from(30),
+                [position; 16],
+            ),
+            2,
+            u64::from(position),
+            source(95, position),
+            UtxoCommitmentKind::Transact,
+        ))
+    });
+    let delta = WalletLogDelta {
+        nullifiers: inputs
+            .iter()
+            .zip([send.clone(), unshield.clone()])
+            .map(|(input, source)| SpentNullifier {
+                tree: input.utxo.tree,
+                nullifier: input.utxo.nullifier(keys.nullifying_key),
+                source,
+            })
+            .collect(),
+        sender_scan_outputs: vec![sender_scan_output(keys, send.clone())],
+        ..empty_delta()
+    };
+    (inputs.to_vec(), delta)
+}
+
+#[tokio::test]
+async fn passive_scan_restores_an_exact_send_and_a_full_unshield_on_opt_in() {
+    let root_dir = temp_db_root("wallet-passive-scan");
+    let db = Arc::new(
+        DbStore::open(DbConfig {
+            root_dir: root_dir.clone(),
+        })
+        .expect("open db"),
+    );
+    let mut cfg = wallet_config();
+    cfg.scan_keys =
+        ViewingKeyData::from_spending_public_key([7; 32], [U256::from(11), U256::from(12)]);
+    let (live_tx, _) = broadcast::channel(8);
+    let (request_tx, _request_rx) = mpsc::channel(8);
+    let start = async |actor_id, proof_maintenance, utxos, checkpoint| {
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_wallet_worker(
+            WalletWorkerServices {
+                db: Arc::clone(&db),
+                http_client: None,
+                indexed_artifact_source: None,
+                poi_runtime: test_wallet_poi_runtime(),
+                forest: Arc::new(RwLock::new(MerkleForest::new())),
+                backfill_tx: request_tx.clone(),
+                backfill_sender: tx.clone(),
+                public_data_plane: test_public_data_plane(&db),
+                poi_submitter: ChainPoiSubmitterHandle::detached_for_test(),
+            },
+            WalletConfig {
+                proof_maintenance,
+                ..cfg.clone()
+            },
+            actor_id,
+            live_tx.subscribe(),
+            rx,
+            cancel.clone(),
+            utxos,
+            checkpoint,
+        )
+        .await
+        .expect("spawn wallet worker");
+        (handle, tx, cancel)
+    };
+    let send = source(109, 0x71);
+    let unshield = source(110, 0x72);
+    let (inputs, delta) = exact_send_and_full_unshield(&cfg.scan_keys, &send, &unshield);
+    let (handle, tx, cancel) = start(1, false, inputs, 100).await;
+    assert_eq!(
+        send_apply(&handle, &tx, indexed_delta_batch(101, 110, delta), 0).await,
+        WalletBackfillApplyResult::Committed { committed_to: 110 }
+    );
+    let paused = *handle.observation().ppoi_workflow_status();
+    assert_eq!(paused.unchecked, 2);
+    assert_eq!(paused.outstanding_count(), 0);
+    cancel.cancel();
+    wait_for_readiness(
+        &mut handle.subscribe_observation(),
+        WalletReadiness::Shutdown,
+    )
+    .await;
+
+    let candidate = |source: &UtxoSource| {
+        db.get_sender_transaction_candidate(cfg.chain.chain_id, &cfg.cache_key, &source.tx_hash)
+            .expect("read sender evidence")
+            .expect("retained candidate")
+    };
+    assert!(candidate(&send).outputs[0].note.is_some());
+    assert!(candidate(&unshield).outputs.is_empty());
+    let spent = db.load_wallet_utxos(&cfg.cache_key).expect("reload spends");
+    assert_eq!(spent.len(), 2);
+    assert!(spent.iter().all(|input| input.spent.is_some()));
+
+    // No rescan. The proxy-only worker can now attempt recovery, but lacks local proof data.
+    let (enabled, tx, cancel) = start(2, true, spent, 110).await;
+    assert_eq!(
+        send_target(&enabled, &tx, 110, 0).await,
+        WalletBackfillFinishResult::Ready { committed_to: 110 }
+    );
+    let mut observations = enabled.subscribe_observation();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        observations.wait_for(|obs| obs.ppoi_workflow_status().awaiting_poi_data == 2),
+    )
+    .await
+    .expect("both candidates entered recovery")
+    .expect("worker running");
+    assert_eq!(enabled.observation().ppoi_workflow_status().unchecked, 0);
+    cancel.cancel();
+    wait_for_readiness(&mut observations, WalletReadiness::Shutdown).await;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
 #[tokio::test]
 async fn wallet_scan_commit_does_not_perform_inline_poi_status_refresh() {
     // Architectural invariant: scan commit never awaits POI status I/O.

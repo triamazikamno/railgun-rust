@@ -118,12 +118,28 @@ struct SyncManagerState {
     lease: Option<DbRuntimeLease>,
     chains: HashMap<ChainKey, Arc<ChainService>>,
     pending_starts: HashMap<ChainKey, PendingChainStart>,
-    removals: HashMap<ChainKey, watch::Sender<bool>>,
+    removals: HashMap<ChainKey, ChainRemoval>,
     reset: Option<watch::Sender<bool>>,
     shutdown: Option<watch::Sender<bool>>,
     next_start_id: u64,
     site_list_cancel: CancellationToken,
     site_list_task: Option<JoinHandle<()>>,
+}
+
+impl SyncManagerState {
+    fn begin_chain_removal(&mut self, key: ChainKey) -> watch::Receiver<bool> {
+        let (done, receiver) = watch::channel(false);
+        let service = self.chains.remove(&key);
+        self.removals.insert(key, ChainRemoval { done, service });
+        receiver
+    }
+}
+
+struct ChainRemoval {
+    done: watch::Sender<bool>,
+    // Keep the registration gate reachable until shutdown finishes, even
+    // after the service has disappeared from normal chain lookups.
+    service: Option<Arc<ChainService>>,
 }
 
 struct PendingChainStart {
@@ -287,11 +303,11 @@ impl SyncManager {
                 if state.lifecycle != SyncManagerLifecycle::Running {
                     return Err(SyncManagerError::Shutdown);
                 }
-                if let Some(removal) = state.removals.iter().find_map(|(removing, done)| {
+                if let Some(removal) = state.removals.iter().find_map(|(removing, removal)| {
                     (removing == &key
                         || (self.poi_policy.is_indexed_artifacts()
                             && removing.chain_id == key.chain_id))
-                        .then(|| done.subscribe())
+                        .then(|| removal.done.subscribe())
                 }) {
                     AddChainAdmission::Wait(removal)
                 } else if let Some(existing) = state.chains.get(&key) {
@@ -393,10 +409,9 @@ impl SyncManager {
                 if let Some(reset) = state.reset.as_ref() {
                     RemoveChainAdmission::WaitForReset(reset.subscribe())
                 } else if let Some(removal) = state.removals.get(key) {
-                    RemoveChainAdmission::WaitForRemoval(removal.subscribe())
+                    RemoveChainAdmission::WaitForRemoval(removal.done.subscribe())
                 } else {
-                    let (done, done_rx) = watch::channel(false);
-                    state.removals.insert(*key, done);
+                    let done_rx = state.begin_chain_removal(*key);
                     if let Some(pending) = state.pending_starts.get_mut(key) {
                         pending.cancellation = Some(PendingStartCancellation::Removed);
                         pending.cancel.cancel();
@@ -564,34 +579,55 @@ impl SyncManager {
         chain.wallet_handle(cache_key).await
     }
 
+    /// Waits for this actor's backfill removal and worker join, including when
+    /// another caller has already taken the registration for retirement.
     pub async fn remove_wallet_session(
         &self,
         handle: &WalletHandle,
     ) -> Result<(), SyncManagerError> {
-        let chain = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .chains
-            .get(handle.chain_key())
-            .cloned()
-            .ok_or(SyncManagerError::ChainNotFound)?;
-        chain.unregister_wallet(handle).await;
+        let chain = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = handle.chain_key();
+            state
+                .chains
+                .get(key)
+                .or_else(|| state.removals.get(key)?.service.as_ref())
+                .cloned()
+                .ok_or(SyncManagerError::ChainNotFound)?
+        };
+        chain.unregister_wallet(handle).await?;
         Ok(())
     }
 
-    pub async fn remove_all_wallets(&self) {
-        let chains = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .chains
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for chain in chains {
-            chain.unregister_all_wallets().await;
+    /// Drains wallet workers on active chains and chains being removed, without
+    /// stopping chain services or submitters. Fence new wallet starts before calling.
+    /// Waits for every chain, including prior unregisters, before returning an
+    /// error. A failed retirement remains observable until chain removal completes.
+    pub async fn remove_all_wallets(&self) -> Result<(), SyncManagerError> {
+        let chains = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retiring = state
+                .removals
+                .values()
+                .filter_map(|removal| removal.service.as_ref());
+            state
+                .chains
+                .values()
+                .chain(retiring)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let results = join_all(chains.iter().map(ChainService::unregister_all_wallets)).await;
+        for result in results {
+            result?;
         }
+        Ok(())
     }
 
     pub async fn reset_public_sync_caches(
@@ -609,7 +645,7 @@ impl SyncManager {
                 if let Some(reset) = state.reset.as_ref() {
                     Some(reset.subscribe())
                 } else if let Some(removal) = state.removals.values().next() {
-                    Some(removal.subscribe())
+                    Some(removal.done.subscribe())
                 } else {
                     let (done, _) = watch::channel(false);
                     state.reset = Some(done);
@@ -812,16 +848,17 @@ async fn run_chain_removal(
     let service = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .chains
-        .remove(&key);
+        .removals
+        .get(&key)
+        .and_then(|removal| removal.service.clone());
     if let Some(service) = service {
         service.shutdown().await;
     }
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(done) = state.removals.remove(&key) {
-        let _ = done.send(true);
+    if let Some(removal) = state.removals.remove(&key) {
+        let _ = removal.done.send(true);
     }
 }
 
@@ -845,24 +882,24 @@ async fn run_manager_shutdown(
             state
                 .removals
                 .values()
-                .map(watch::Sender::subscribe)
+                .map(|removal| removal.done.subscribe())
                 .collect::<Vec<_>>(),
         )
     };
     wait_for_all(&mut pending).await;
     wait_for_all(&mut removals).await;
-    let services = {
+    let keys = {
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .chains
-            .drain()
-            .map(|(_, service)| service)
-            .collect::<Vec<_>>()
+        let keys = state.chains.keys().copied().collect::<Vec<_>>();
+        for &key in &keys {
+            drop(state.begin_chain_removal(key));
+        }
+        keys
     };
-    for service in services {
-        service.shutdown().await;
+    for key in keys {
+        run_chain_removal(Arc::clone(&state), key, None).await;
     }
     join_site_list_refresh(&state).await;
     let mut state = state

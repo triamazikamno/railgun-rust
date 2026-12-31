@@ -80,6 +80,43 @@ async fn public_broadcaster_partial_unshield_keeps_candidate_after_scan_and_main
 }
 
 #[tokio::test]
+async fn change_recovery_keeps_fee_note_without_blocking_unshield() {
+    let fixture =
+        partial_unshield_fixture("unshield-awaiting-change", UnshieldFixtureShape::FeeValid).await;
+    let attempts = SenderUnshieldAttempts::default();
+    let report = Box::pin(run_partial_unshield_maintenance(&fixture, &attempts)).await;
+    let candidate = fixture.stored_candidate().expect("retain the fee note");
+    let work = candidate.unshield.expect("track unshield independently");
+    assert_eq!(work.railgun_txids, [fixture.railgun_txid]);
+    assert_eq!(
+        fixture.published_workflow().outstanding_count(),
+        1,
+        "only the unshield remains"
+    );
+    assert!(
+        report.retrying > 0,
+        "missing prover leaves the unshield retryable"
+    );
+    seed_valid_unshield(&fixture).await;
+    Box::pin(run_partial_unshield_maintenance(&fixture, &attempts)).await;
+    assert!(
+        fixture
+            .stored_candidate()
+            .expect("change still needs the fee note")
+            .unshield
+            .is_none()
+    );
+    assert_eq!(
+        fixture.published_workflow().outstanding_count(),
+        0,
+        "change evidence is not outgoing work"
+    );
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
 async fn covered_partial_unshield_records_txid_without_handing_off_outputs() {
     let fixture = partial_unshield_fixture(
         "covered-partial-unshield",
@@ -462,9 +499,41 @@ async fn routed_unshield_waits_for_admission_then_sends_over_its_own_route() {
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }
 
+async fn check_paused_blocked_refund(fixture: &PartialUnshieldFixture) {
+    // A block can affect either a new scan or an already recorded attempt.
+    let mut candidate = fixture.stored_candidate().expect("scanned refund");
+    for unshield in [
+        Some(SenderTransactionCandidateUnshield {
+            railgun_txids: vec![fixture.railgun_txid],
+            outputs_handed_off: true,
+        }),
+        None,
+    ] {
+        candidate.unshield = unshield;
+        store_passive_candidate(fixture, &candidate);
+        check_passive_senders(
+            &fixture.db,
+            &fixture.cfg,
+            &fixture.handle,
+            &fixture.public_data_plane,
+            &[fixture.list_key],
+            &test_artifact_poi_runtime(),
+            BeforeRetirement::Unchanged,
+        )
+        .await;
+        assert_eq!(
+            fixture
+                .stored_candidate()
+                .expect("retained blocked refund")
+                .unshield,
+            candidate.unshield
+        );
+    }
+}
+
 #[tokio::test]
 async fn shield_blocked_refund_retires_spend_only_candidate_without_submission() {
-    let fixture = partial_unshield_fixture(
+    let mut fixture = partial_unshield_fixture(
         "shield-blocked-refund",
         UnshieldFixtureShape::UnshieldOnly {
             input_blocked: true,
@@ -479,9 +548,11 @@ async fn shield_blocked_refund_retires_spend_only_candidate_without_submission()
     )
     .await;
 
+    fixture.cfg.proof_maintenance = false;
     commit_unshield_only_scan(&fixture).await;
-    assert!(fixture.stored_candidate().is_some());
+    check_paused_blocked_refund(&fixture).await;
 
+    fixture.cfg.proof_maintenance = true;
     let report = Box::pin(run_partial_unshield_maintenance(
         &fixture,
         &SenderUnshieldAttempts::default(),
@@ -517,7 +588,7 @@ async fn shield_blocked_refund_retires_spend_only_candidate_without_submission()
 /// candidate exists and the public TXID row is cached. Rescanning recovers the unshield.
 #[tokio::test]
 async fn rescanned_unshield_only_spend_recreates_candidate_and_completes_unshield() {
-    let fixture = partial_unshield_fixture(
+    let mut fixture = partial_unshield_fixture(
         "rescanned-unshield-only",
         UnshieldFixtureShape::UnshieldOnly {
             input_blocked: false,
@@ -526,6 +597,7 @@ async fn rescanned_unshield_only_spend_recreates_candidate_and_completes_unshiel
     .await;
     assert!(fixture.stored_candidate().is_none());
 
+    fixture.cfg.proof_maintenance = false;
     let discovered = commit_unshield_only_scan(&fixture).await;
     let expected = fixture
         .candidate
@@ -545,6 +617,7 @@ async fn rescanned_unshield_only_spend_recreates_candidate_and_completes_unshiel
         Some(expected)
     );
 
+    fixture.cfg.proof_maintenance = true;
     let attempts = SenderUnshieldAttempts::default();
     let handed_off = Box::pin(run_partial_unshield_maintenance(&fixture, &attempts)).await;
     assert_eq!(
@@ -651,12 +724,19 @@ async fn early_submission_sends_one_proof_and_writes_no_private_record() {
     let proof = supplied_proof(&fixture);
     let calls = || fixture.submitter.calls().len();
 
+    let mut submissions = fixture.handle.subscribe_ppoi_submissions();
     let attempts = SenderUnshieldAttempts::early();
     let started = Instant::now();
     submit_early(&fixture, &attempts, &proof).await;
     assert_eq!(calls(), 1);
+    assert!(
+        submissions.has_changed().unwrap(),
+        "early unshield submitted"
+    );
+    assert_eq!(*submissions.borrow_and_update(), 0);
     submit_early(&fixture, &attempts, &proof).await;
     assert_eq!(calls(), 1, "an acknowledged proof is not resent");
+    assert!(!submissions.has_changed().unwrap());
     assert!(
         attempts.is_waiting_at(fixture.railgun_txid, started + Duration::from_secs(31)),
         "the retry cap leaves the acknowledged wait alone"
@@ -672,25 +752,12 @@ async fn early_submission_sends_one_proof_and_writes_no_private_record() {
     assert!(attempts.is_waiting_at(fixture.railgun_txid, started + Duration::from_secs(29)));
     assert!(!attempts.is_waiting_at(fixture.railgun_txid, finished + Duration::from_secs(30)));
 
-    assert!(fixture.stored_candidate().is_none());
-    assert!(
-        fixture
-            .db
-            .list_pending_output_poi_contexts(fixture.cfg.chain.chain_id, &fixture.cfg.cache_key)
-            .expect("list pending contexts")
-            .is_empty()
-    );
-    assert!(
-        fixture
-            .db
-            .list_output_poi_recoveries(fixture.cfg.chain.chain_id, &fixture.cfg.cache_key)
-            .expect("list output recoveries")
-            .is_empty()
-    );
+    assert_no_early_records(&fixture);
 
     commit_unshield_only_scan(&fixture).await;
     let attempts = SenderUnshieldAttempts::default();
     Box::pin(run_partial_unshield_maintenance(&fixture, &attempts)).await;
+    assert_eq!(*submissions.borrow_and_update(), 0);
     Box::pin(process_stored_sender_unshields(
         &fixture,
         &attempts,
@@ -704,9 +771,35 @@ async fn early_submission_sends_one_proof_and_writes_no_private_record() {
         "finalized work does not wait for the early retry"
     );
 
+    assert!(
+        submissions.has_changed().unwrap(),
+        "finalized full unshield submitted"
+    );
+    assert_eq!(*submissions.borrow(), 0);
+
     let PartialUnshieldFixture { root_dir, db, .. } = fixture;
     drop(db);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+fn assert_no_early_records(fixture: &PartialUnshieldFixture) {
+    let chain = fixture.cfg.chain.chain_id;
+    let wallet = &fixture.cfg.cache_key;
+    assert!(fixture.stored_candidate().is_none());
+    assert!(
+        fixture
+            .db
+            .list_pending_output_poi_contexts(chain, wallet)
+            .expect("list pending contexts")
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .db
+            .list_output_poi_recoveries(chain, wallet)
+            .expect("list output recoveries")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -979,12 +1072,62 @@ pub(super) fn ready_poi_cache(
     cache
 }
 
+async fn seed_unshield_batch(
+    db: &Arc<DbStore>,
+    cfg: &WalletConfig,
+    txid_transaction: IndexedRailgunTransaction,
+    foreign: Option<&SenderTransactionCandidateOutput>,
+) -> ChainPublicDataPlane {
+    let tx_hash = txid_transaction.transaction_hash;
+    let mut batch = vec![txid_transaction];
+    if let Some(output) = foreign {
+        batch.push(IndexedRailgunTransaction {
+            id: "foreign_send".to_owned(),
+            nullifiers: vec![U256::from(999)],
+            commitments: vec![U256::from_be_bytes(output.commitment.0)],
+            has_unshield: false,
+            utxo_tree_out: U64::from(output.tree),
+            utxo_batch_start_position_out: U64::from(output.position),
+            ..batch[0].clone()
+        });
+    }
+    seed_txid_artifact(db.as_ref(), cfg, batch).await;
+    let public_data_plane = test_public_data_plane_with_poi_service(db);
+    let (rows, _) = public_data_plane
+        .txid_transactions_for_outer_hash_with_authority(
+            &DataPlanePublicTxidCacheKey::new(
+                ChainScope {
+                    chain_type: ChainType::Evm,
+                    chain_id: cfg.chain.chain_id,
+                    railgun_contract: cfg.chain.contract,
+                },
+                DEFAULT_TXID_VERSION,
+            ),
+            tx_hash,
+        )
+        .expect("load artifact-bounded sender row");
+    assert_eq!(
+        rows.len(),
+        1 + usize::from(foreign.is_some()),
+        "maintenance can see the whole batch"
+    );
+    public_data_plane
+}
+
 /// A public-broadcaster spend paying a broadcaster fee, wallet change and an unshield, or a full
 /// unshield for `UnshieldOnly`, or change and an unshield for `SelfBroadcast`. The unshield
 /// (keyed by its Railgun TXID) stays Missing.
 async fn partial_unshield_fixture(
     name: &str,
     shape: UnshieldFixtureShape,
+) -> PartialUnshieldFixture {
+    unshield_batch_fixture(name, shape, None).await
+}
+
+async fn unshield_batch_fixture(
+    name: &str,
+    shape: UnshieldFixtureShape,
+    foreign: Option<&SenderTransactionCandidateOutput>,
 ) -> PartialUnshieldFixture {
     let unshield_only = matches!(shape, UnshieldFixtureShape::UnshieldOnly { .. });
     let self_broadcast = matches!(shape, UnshieldFixtureShape::SelfBroadcast);
@@ -1144,24 +1287,10 @@ async fn partial_unshield_fixture(
         utxo_batch_start_position_out: U64::from(fee_position),
     };
     let railgun_txid = txid_transaction.railgun_txid();
-    seed_txid_artifact(db.as_ref(), &cfg, vec![txid_transaction]).await;
-    let public_data_plane = test_public_data_plane_with_poi_service(&db);
-    let (rows, _) = public_data_plane
-        .txid_transactions_for_outer_hash_with_authority(
-            &DataPlanePublicTxidCacheKey::new(
-                ChainScope {
-                    chain_type: ChainType::Evm,
-                    chain_id: cfg.chain.chain_id,
-                    railgun_contract: cfg.chain.contract,
-                },
-                DEFAULT_TXID_VERSION,
-            ),
-            spend_source.tx_hash,
-        )
-        .expect("load artifact-bounded sender row");
-    assert_eq!(rows.len(), 1, "maintenance can see the unshield TXID row");
+    let public_data_plane = seed_unshield_batch(&db, &cfg, txid_transaction, foreign).await;
 
     let valid_blinded_commitments = match shape {
+        UnshieldFixtureShape::FeeValid => vec![fee_blinded_commitment],
         UnshieldFixtureShape::OutputsValid => {
             vec![fee_blinded_commitment, change_blinded_commitment]
         }
@@ -1559,4 +1688,260 @@ async fn process_stored_sender_unshields(
         report = work => report,
         () = actor => unreachable!("the apply channel stays open during unshield work"),
     }
+}
+
+/// A batched scan retains the foreign output without a sender note. Its own POI status
+/// is immaterial to this wallet, even when it is the only private output in the batch.
+async fn passive_unshield_fixture(shape: UnshieldFixtureShape) -> PartialUnshieldFixture {
+    let foreign = SenderTransactionCandidateOutput {
+        tree: 3,
+        position: 6,
+        commitment: FixedBytes::from(U256::from(17).to_be_bytes::<32>()),
+        note: None,
+    };
+    let mut fixture = unshield_batch_fixture("passive-unshield", shape, Some(&foreign)).await;
+    fixture.cfg.proof_maintenance = false;
+    if fixture.candidate.outputs.is_empty() {
+        commit_unshield_only_scan(&fixture).await;
+    }
+    let mut candidate = fixture.stored_candidate().expect("scanned candidate");
+    candidate.outputs.push(foreign);
+    store_passive_candidate(&fixture, &candidate);
+    fixture
+}
+
+fn store_passive_candidate(
+    fixture: &PartialUnshieldFixture,
+    candidate: &SenderTransactionCandidate,
+) {
+    fixture
+        .db
+        .put_opaque_wallet_private_row(
+            &candidate.namespace(),
+            WalletPrivateRecordKind::SenderTransactionCandidate,
+            &OpaqueWalletPrivateRow {
+                row_id: candidate.row_identity(),
+                payload: candidate.encode().expect("encode sender candidate"),
+            },
+        )
+        .expect("persist sender candidate");
+}
+
+async fn handed_off_fee_fixture() -> PartialUnshieldFixture {
+    let fixture = partial_unshield_fixture(
+        "passive-handed-off-unshield",
+        UnshieldFixtureShape::OutputsCovered,
+    )
+    .await;
+    let mut candidate = fixture.stored_candidate().expect("scanned candidate");
+    // Materialization saved the fee proof and treated owned change as a substitute.
+    let chain = fixture.cfg.chain.chain_id;
+    let wallet = fixture.cfg.cache_key.as_str();
+    fixture
+        .db
+        .delete_pending_output_poi_context(chain, wallet, &candidate.outputs[1].commitment)
+        .expect("only the fee has a saved proof");
+    candidate.unshield = Some(SenderTransactionCandidateUnshield {
+        railgun_txids: vec![fixture.railgun_txid],
+        outputs_handed_off: true,
+    });
+    store_passive_candidate(&fixture, &candidate);
+
+    fixture
+}
+
+#[tokio::test]
+async fn unshield_completion_retains_handed_off_fee_note_for_missing_change() {
+    let fixture = handed_off_fee_fixture().await;
+    seed_valid_unshield(&fixture).await;
+    let report = Box::pin(run_partial_unshield_maintenance(
+        &fixture,
+        &SenderUnshieldAttempts::default(),
+    ))
+    .await;
+    assert_eq!(report.unshields_validated, 1);
+    let retained = fixture
+        .stored_candidate()
+        .expect("change still needs the fee note");
+    assert!(retained.unshield.is_none());
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn passive_retirement_leaves_handed_off_output_pending_when_unshield_is_valid() {
+    let mut fixture = handed_off_fee_fixture().await;
+    Box::pin(run_partial_unshield_maintenance(
+        &fixture,
+        &SenderUnshieldAttempts::default(),
+    ))
+    .await;
+    fixture.cfg.proof_maintenance = false;
+    let reconcile = async || {
+        seed_valid_unshield(&fixture).await;
+        check_passive_senders(
+            &fixture.db,
+            &fixture.cfg,
+            &fixture.handle,
+            &fixture.public_data_plane,
+            &[fixture.list_key],
+            &test_artifact_poi_runtime(),
+            BeforeRetirement::Unchanged,
+        )
+        .await;
+    };
+    reconcile().await;
+    let paused =
+        wallet_ppoi_workflow_status_for_test(&fixture.db, &fixture.cfg, &[fixture.list_key], 0);
+    assert_eq!(paused.unchecked, 1);
+    assert!(
+        fixture
+            .stored_candidate()
+            .expect("retain change evidence")
+            .unshield
+            .is_none()
+    );
+    let chain = fixture.cfg.chain.chain_id;
+    let wallet = fixture.cfg.cache_key.as_str();
+    let candidate = &fixture.candidate;
+    let change = fixture.wallet_utxos[1].utxo.poi.blinded_commitment;
+    let fee = fixture
+        .db
+        .get_pending_output_poi_context(chain, wallet, &candidate.outputs[0].commitment)
+        .unwrap()
+        .expect("pending fee");
+    fixture
+        .db
+        .put_pending_output_poi_context(&previous_key_pending_context(&fee))
+        .unwrap();
+    let fee_commitment =
+        pending_output_poi_submit_identity(&fee, fee.observation.as_ref().unwrap())
+            .unwrap()
+            .derived_blinded_commitment;
+    for (valid, retained) in [(vec![change], true), (vec![change, fee_commitment], false)] {
+        seed_data_plane_poi_cache(
+            &fixture.public_data_plane,
+            chain,
+            fixture.list_key,
+            ready_poi_cache(chain, fixture.list_key, &valid),
+        )
+        .await;
+        reconcile().await;
+        assert_eq!(
+            fixture.stored_candidate().is_some(),
+            retained,
+            "retire only after the fee is also Valid"
+        );
+    }
+    assert_eq!(fixture.published_workflow().unchecked, 1);
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+#[tokio::test]
+async fn passive_retirement_requires_current_unshield_validity_even_with_valid_outputs() {
+    for shape in [
+        UnshieldFixtureShape::UnshieldOnly {
+            input_blocked: false,
+        },
+        UnshieldFixtureShape::OutputsValid,
+    ] {
+        let fixture = passive_unshield_fixture(shape).await;
+        let lists = [fixture.list_key];
+        let runtime = test_artifact_poi_runtime();
+        let check = |before| {
+            check_passive_senders(
+                &fixture.db,
+                &fixture.cfg,
+                &fixture.handle,
+                &fixture.public_data_plane,
+                &lists,
+                &runtime,
+                before,
+            )
+        };
+        check(BeforeRetirement::Unchanged).await;
+        assert!(
+            fixture
+                .stored_candidate()
+                .expect("unresolved unshield")
+                .unshield
+                .is_none()
+        );
+        let status = wallet_ppoi_workflow_status_after_mutations(
+            fixture.db.as_ref(),
+            &fixture.cfg,
+            &lists,
+            0,
+            PoiPrivateRows::default(),
+        )
+        .expect("restore workflow")
+        .status;
+        assert!(status.unchecked > 0);
+        assert_eq!(status.outstanding_count(), 0);
+
+        seed_valid_unshield(&fixture).await;
+        check(BeforeRetirement::AdvanceCorpus).await;
+        assert!(fixture.stored_candidate().is_some(), "stale evidence");
+        check(BeforeRetirement::Unchanged).await;
+        assert!(fixture.stored_candidate().is_none());
+        assert_eq!(fixture.published_workflow().unchecked, 0);
+        assert_eq!(fixture.published_workflow().validation_revision, 0);
+
+        let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+        drop(db);
+        fs::remove_dir_all(root_dir).expect("remove temp db dir");
+    }
+}
+
+#[tokio::test]
+async fn passive_retirement_rechecks_all_candidates_in_one_scan_per_authority() {
+    let (mut fixture, candidates, proofs) = three_early_unshields_fixture(false).await;
+    fixture.cfg.proof_maintenance = false;
+    for candidate in &candidates {
+        store_passive_candidate(&fixture, candidate);
+    }
+    for txid in proofs.keys() {
+        fixture.railgun_txid = *txid;
+        seed_valid_unshield(&fixture).await;
+    }
+
+    check_passive_senders(
+        &fixture.db,
+        &fixture.cfg,
+        &fixture.handle,
+        &fixture.public_data_plane,
+        &[fixture.list_key],
+        &test_artifact_poi_runtime(),
+        BeforeRetirement::ChangeTxidCoverage,
+    )
+    .await;
+
+    let reads = crate::txid_cache::TRACKED_PAGE_READS
+        .lock()
+        .expect("page counters")
+        .remove(fixture.db.root_dir())
+        .expect("actor read count");
+    // Validated coverage ends on the first page. The two remaining hashes share
+    // one artifact scan of all three pages.
+    assert!(reads <= 4, "actor read {reads} pages");
+    let retained = fixture
+        .db
+        .list_sender_transaction_candidates(fixture.cfg.chain.chain_id, &fixture.cfg.cache_key)
+        .expect("read retained candidates")
+        .into_iter()
+        .map(|candidate| candidate.source.tx_hash)
+        .collect::<BTreeSet<_>>();
+    // The first hash changed authority, the second changed timestamp, and the
+    // last still matches. Neither stale record should prevent the last deletion.
+    assert_eq!(
+        retained,
+        BTreeSet::from([source(0xc1).tx_hash, source(0xc2).tx_hash])
+    );
+
+    let PartialUnshieldFixture { root_dir, db, .. } = fixture;
+    drop(db);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }

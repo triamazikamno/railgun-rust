@@ -66,6 +66,7 @@ fn observation_publication_preserves_workflow_and_terminal_clears_submission_pro
         &WalletPpoiWorkflowStatus::default()
     );
     let status = WalletPpoiWorkflowStatus {
+        unchecked: 0,
         awaiting_recovery: 5,
         awaiting_public_txid_data: 0,
         awaiting_poi_data: 0,

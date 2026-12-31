@@ -1,22 +1,80 @@
 //! Whether a sender candidate's outputs are already Valid or covered by pending contexts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy::primitives::U256;
 
 use crate::wallet::saved_poi_compatibility::{
-    corpus_valid_blinded_commitments, saved_pending_context_is_compatible,
+    corpus_valid_blinded_commitments, saved_pending_context_is_compatible, unresolved_output_lists,
 };
 use crate::wallet::{
-    BlindedCommitmentData, DEFAULT_TXID_VERSION, EVM_CHAIN_TYPE, FixedBytes, Note,
-    OutputPoiRecoveryRequest, PendingOutputPoiContextRecord, PoiStatus, PoiStatusReader,
-    PublicPoiCorpusHandle, PublicPoiCorpusKey, SenderTransactionCandidate,
-    SenderTransactionCandidateSpend, Utxo, UtxoCommitmentKind, UtxoPoiMetadata, WalletUtxo,
+    BlindedCommitmentData, FixedBytes, Note, OutputPoiRecoveryRequest,
+    PendingOutputPoiContextRecord, PublicPoiCorpusHandle, PublicPoiCorpusKey,
+    SenderTransactionCandidate, SenderTransactionCandidateSpend, Utxo, UtxoCommitmentKind,
+    UtxoPoiMetadata, WalletUtxo,
 };
 
-use super::{SenderCandidateCurrency, sender_candidate_still_current};
+use super::{
+    SenderCandidateCurrency, SenderCandidatePublicDataFence, sender_candidate_still_current,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SenderCandidateLocalClassification {
     pub(crate) external_outputs: Vec<BlindedCommitmentData>,
+    external_commitments: BTreeSet<U256>,
+    unspent_owned: BTreeMap<U256, BlindedCommitmentData>,
+}
+
+impl SenderCandidateLocalClassification {
+    pub(in crate::wallet) fn required_for_retirement(
+        &self,
+        fence: &SenderCandidatePublicDataFence,
+    ) -> Vec<BlindedCommitmentData> {
+        let mut required = self.external_outputs.clone();
+        required.extend(self.required_change(fence));
+        required
+    }
+
+    /// Recovering change needs every sibling note in the same inner transaction.
+    /// An all-owned row can be reconstructed from wallet notes alone.
+    pub(in crate::wallet) fn required_change(
+        &self,
+        fence: &SenderCandidatePublicDataFence,
+    ) -> Vec<BlindedCommitmentData> {
+        let mut required = Vec::new();
+        for row in &fence.rows {
+            let outputs = &row.transaction.commitments;
+            if outputs
+                .iter()
+                .any(|id| self.external_commitments.contains(id))
+            {
+                required.extend(
+                    outputs
+                        .iter()
+                        .filter_map(|id| self.unspent_owned.get(id).copied()),
+                );
+            }
+        }
+        required
+    }
+}
+
+/// Qualification consumes every wallet-authored private output and requires a sender note for
+/// each. Other inner transactions in the same outer batch can leave outputs without a note.
+/// Classify only the wallet's outputs, keeping the original candidate for the actor identity check.
+pub(in crate::wallet) fn classify_qualified_sender_outputs(
+    candidate: &SenderTransactionCandidate,
+    wallet_utxos: &[WalletUtxo],
+    scan_keys: &railgun_wallet::scan::WalletScanKeys,
+) -> Option<SenderCandidateLocalClassification> {
+    if candidate.outputs.iter().all(|output| output.note.is_some()) {
+        return classify_sender_candidate_for_local_retirement(candidate, wallet_utxos, scan_keys);
+    }
+    let mut wallet_outputs = candidate.clone();
+    wallet_outputs
+        .outputs
+        .retain(|output| output.note.is_some());
+    classify_sender_candidate_for_local_retirement(&wallet_outputs, wallet_utxos, scan_keys)
 }
 
 /// Classify a candidate without consulting public or remote state.
@@ -28,7 +86,7 @@ pub(crate) struct SenderCandidateLocalClassification {
 /// output. An all-owned candidate classifies with no external outputs, which settles only its
 /// private outputs, not its unshields. A candidate without outputs is `None`: it takes the
 /// no-private-output unshield route instead.
-pub(crate) fn classify_sender_candidate_for_local_retirement(
+pub(super) fn classify_sender_candidate_for_local_retirement(
     candidate: &SenderTransactionCandidate,
     wallet_utxos: &[WalletUtxo],
     scan_keys: &railgun_wallet::scan::WalletScanKeys,
@@ -42,24 +100,27 @@ pub(crate) fn classify_sender_candidate_for_local_retirement(
     }
 
     let mut external_outputs = Vec::new();
+    let mut external_commitments = BTreeSet::new();
+    let mut unspent_owned = BTreeMap::new();
     let mut external_blinded_commitments = BTreeSet::new();
     for output in &candidate.outputs {
         let owned_by_scan_key = output.note.as_ref().is_some_and(|note| {
             note.npk == Note::npk_for(scan_keys.master_public_key, note.random)
         });
-        let exact_wallet_matches = wallet_utxos
-            .iter()
-            .filter(|wallet_utxo| {
-                wallet_utxo_matches_sender_output(candidate, scan_keys, output, wallet_utxo)
-            })
-            .count();
-
-        if exact_wallet_matches > 1 {
+        let mut matches = wallet_utxos.iter().filter(|wallet_utxo| {
+            wallet_utxo_matches_sender_output(candidate, scan_keys, output, wallet_utxo)
+        });
+        let owned = matches.next();
+        if matches.next().is_some() {
             return None;
         }
         if owned_by_scan_key {
-            if exact_wallet_matches != 1 {
-                return None;
+            let owned = owned?;
+            if !owned.is_spent() {
+                unspent_owned.insert(
+                    U256::from_be_bytes(output.commitment.0),
+                    BlindedCommitmentData::transact(owned.utxo.poi.blinded_commitment),
+                );
             }
             continue;
         }
@@ -74,11 +135,16 @@ pub(crate) fn classify_sender_candidate_for_local_retirement(
         if !external_blinded_commitments.insert(recomputed.poi.blinded_commitment) {
             return None;
         }
+        external_commitments.insert(U256::from_be_bytes(output.commitment.0));
         external_outputs.push(BlindedCommitmentData::transact(
             recomputed.poi.blinded_commitment,
         ));
     }
-    Some(SenderCandidateLocalClassification { external_outputs })
+    Some(SenderCandidateLocalClassification {
+        external_outputs,
+        external_commitments,
+        unspent_owned,
+    })
 }
 
 /// Whether the wallet UTXOs spent by the candidate's source are exactly its wallet spends, with
@@ -169,54 +235,116 @@ fn sender_candidate_poi_identity_matches(
         && actual.blinded_commitment == expected.blinded_commitment
 }
 
-pub(super) async fn locally_valid_sender_candidate(
+/// With no remaining unshield, materialization can still leave an owned
+/// output without a proof. Keep its siblings until change can be recovered.
+/// The actor repeats this decision against its current wallet and corpus.
+pub(in crate::wallet) fn change_evidence_after_materialization(
+    candidate: &SenderTransactionCandidate,
+    wallet: &[WalletUtxo],
+    cfg: &crate::wallet::WalletConfig,
+    fence: &SenderCandidatePublicDataFence,
+    lists: &[FixedBytes<32>],
+    valid: &BTreeMap<FixedBytes<32>, BTreeSet<FixedBytes<32>>>,
+    owned: &[crate::wallet::ExpectedWalletOutput],
+) -> Option<SenderTransactionCandidate> {
+    if owned.is_empty() {
+        return None;
+    }
+    let outputs = classify_qualified_sender_outputs(candidate, wallet, &cfg.scan_keys);
+    if outputs.is_some_and(|outputs| {
+        outputs.required_change(fence).iter().all(|change| {
+            unresolved_output_lists(lists, change.blinded_commitment, valid).is_empty()
+        })
+    }) {
+        return None;
+    }
+    Some(candidate.change_evidence())
+}
+
+pub(super) enum SenderOutputStatus {
+    NeedsRecovery,
+    RetainCandidate,
+    Valid { retain_change: bool },
+}
+
+impl SenderOutputStatus {
+    /// Pending contexts prevent reproving. When only change is pending, still
+    /// record that the Valid recipient no longer represents outgoing work.
+    pub(super) const fn for_recovery(
+        self,
+        candidate: &SenderTransactionCandidate,
+        coverage: Option<SenderCandidateCoverage>,
+    ) -> Self {
+        match self {
+            Self::Valid {
+                retain_change: true,
+            } if !candidate.change_evidence_only => self,
+            Self::Valid {
+                retain_change: true,
+            } => Self::RetainCandidate,
+            _ if coverage.is_some() => Self::RetainCandidate,
+            _ => self,
+        }
+    }
+}
+
+pub(super) async fn sender_output_status(
     request: &OutputPoiRecoveryRequest<'_>,
     candidate: &SenderTransactionCandidate,
-) -> Option<PublicPoiCorpusHandle> {
-    if !request.poi_runtime.is_indexed_artifacts() || request.active_list_keys.is_empty() {
-        return None;
-    }
-    let classification = classify_sender_candidate_for_local_retirement(
-        candidate,
-        request.wallet_utxos,
-        &request.cfg.scan_keys,
-    )?;
-    let key = PublicPoiCorpusKey::wallet_default(request.cfg.chain.chain_id);
-    if !request
-        .public_data_plane
-        .poi_corpus_ready_for_lists(key.clone(), request.active_list_keys)
-        .await
-    {
-        return None;
-    }
-    let corpus = request
-        .public_data_plane
-        .ensure_poi_corpus(key)
-        .await
-        .ok()?;
+    proof_source: &super::OutputPoiProofSourceResolution,
+    fence: &SenderCandidatePublicDataFence,
+) -> SenderOutputStatus {
+    let super::OutputPoiProofSourceResolution::Local { corpus, .. } = proof_source else {
+        return SenderOutputStatus::NeedsRecovery;
+    };
+    let Some(classification) =
+        classify_qualified_sender_outputs(candidate, request.wallet_utxos, &request.cfg.scan_keys)
+    else {
+        return SenderOutputStatus::NeedsRecovery;
+    };
+    let change = classification.required_change(fence);
+    let mut required = classification.external_outputs.clone();
+    required.extend_from_slice(&change);
     let _revision_fence = corpus.revision_read_fence().await;
-    let statuses = corpus
-        .status_reader()
-        .pois_per_list(
-            DEFAULT_TXID_VERSION,
-            EVM_CHAIN_TYPE,
-            request.cfg.chain.chain_id,
-            request.active_list_keys,
-            &classification.external_outputs,
-        )
+    let Ok(valid) = corpus_valid_blinded_commitments(
+        corpus,
+        request.cfg.chain.chain_id,
+        request.active_list_keys,
+        &required,
+    )
+    .await
+    else {
+        return SenderOutputStatus::RetainCandidate;
+    };
+    let is_valid = |data: &BlindedCommitmentData| valid.contains(&data.blinded_commitment);
+    // Missing change prevents deletion, but independent inner payments
+    // can still be proved and handed to pending-output maintenance.
+    let handed_off = candidate
+        .unshield
+        .as_ref()
+        .is_some_and(|work| work.outputs_handed_off);
+    if !handed_off && !classification.external_outputs.iter().all(is_valid) {
+        SenderOutputStatus::NeedsRecovery
+    } else {
+        SenderOutputStatus::Valid {
+            retain_change: !change.iter().all(is_valid),
+        }
+    }
+}
+
+pub(super) async fn all_valid_locally(
+    corpus: &PublicPoiCorpusHandle,
+    chain_id: u64,
+    active_list_keys: &[FixedBytes<32>],
+    data: &[BlindedCommitmentData],
+) -> bool {
+    let _revision_fence = corpus.revision_read_fence().await;
+    corpus_valid_blinded_commitments(corpus, chain_id, active_list_keys, data)
         .await
-        .ok()?;
-    let all_valid = classification.external_outputs.iter().all(|data| {
-        statuses
-            .get(&data.blinded_commitment)
-            .is_some_and(|per_list| {
-                request
-                    .active_list_keys
-                    .iter()
-                    .all(|list_key| per_list.get(list_key) == Some(&PoiStatus::Valid))
-            })
-    });
-    all_valid.then_some(corpus)
+        .is_ok_and(|valid| {
+            data.iter()
+                .all(|entry| valid.contains(&entry.blinded_commitment))
+        })
 }
 
 async fn locally_valid_sender_candidate_outputs(
@@ -236,9 +364,12 @@ async fn locally_valid_sender_candidate_outputs(
     {
         return BTreeSet::new();
     }
+    // A foreign inner row may contribute commitments without sender notes.
+    // Qualification still requires a note for every wallet-authored output.
     let Some(output_data) = candidate
         .outputs
         .iter()
+        .filter(|output| output.note.is_some())
         .map(|output| {
             let note = output.note.as_ref()?;
             let utxo = Utxo::new(
@@ -344,13 +475,13 @@ pub(super) struct SenderCandidateCoverage {
     pub(super) pending_contexts: u64,
 }
 
-pub(super) fn sender_candidate_coverage_from_routes(
-    candidate: &SenderTransactionCandidate,
+pub(super) fn sender_candidate_coverage_from_routes<'a>(
+    outputs: impl IntoIterator<Item = &'a crate::SenderTransactionCandidateOutput>,
     local_valid_commitments: &BTreeSet<FixedBytes<32>>,
     pending_context_commitments: &BTreeSet<FixedBytes<32>>,
 ) -> Option<SenderCandidateCoverage> {
     let mut coverage = SenderCandidateCoverage::default();
-    for output in &candidate.outputs {
+    for output in outputs {
         if local_valid_commitments.contains(&output.commitment) {
             coverage.local_valid = coverage.local_valid.saturating_add(1);
         } else if pending_context_commitments.contains(&output.commitment) {
@@ -366,16 +497,8 @@ pub(super) async fn sender_candidate_coverage(
     request: &OutputPoiRecoveryRequest<'_>,
     candidate: &SenderTransactionCandidate,
 ) -> Option<SenderCandidateCoverage> {
-    if candidate.validate().is_err()
-        || classify_sender_candidate_for_local_retirement(
-            candidate,
-            request.wallet_utxos,
-            &request.cfg.scan_keys,
-        )
-        .is_none()
-    {
-        return None;
-    }
+    let classification =
+        classify_qualified_sender_outputs(candidate, request.wallet_utxos, &request.cfg.scan_keys)?;
     if !sender_candidate_still_current(
         request.authority,
         request.cache_store,
@@ -426,8 +549,17 @@ pub(super) async fn sender_candidate_coverage(
             pending_context_commitments.insert(output.commitment);
         }
     }
+    // Owned substitutes are recovered separately. Do not repeatedly
+    // prove the fee while its saved context waits for change.
+    let outputs = candidate.outputs.iter().filter(|output| {
+        classification
+            .external_commitments
+            .contains(&U256::from_be_bytes(output.commitment.0))
+            || local_valid_commitments.contains(&output.commitment)
+            || pending_context_commitments.contains(&output.commitment)
+    });
     sender_candidate_coverage_from_routes(
-        candidate,
+        outputs,
         &local_valid_commitments,
         &pending_context_commitments,
     )

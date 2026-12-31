@@ -61,6 +61,7 @@ pub(crate) fn wallet_poi_status_client(
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum WalletPoiRuntime {
     IndexedArtifacts {
         client: PoiRpcClient,
@@ -389,6 +390,8 @@ pub(crate) enum PoiMaintenanceError {
     SenderCandidateReplay(#[source] WalletCacheError),
     #[error("failed to list sender transaction candidates")]
     SenderCandidateList(#[source] WalletCacheError),
+    #[error("failed to retire a locally valid sender transaction candidate")]
+    PassiveRetirement(#[source] WalletCacheError),
 }
 
 #[derive(Debug)]
@@ -422,7 +425,7 @@ impl OutputPoiRecoveryRun<'_> {
         )
         .await;
         let forest = Arc::new(self.forest.read().await.clone());
-        let replay_report =
+        let mut replay_report =
             match super::saved_poi_compatibility::reconstruct_incompatible_sender_candidates(
                 &OutputPoiRecoveryRequest {
                     authority: self.authority,
@@ -473,6 +476,7 @@ impl OutputPoiRecoveryRun<'_> {
         }
         let mut candidate_report =
             materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
+                replacement_outputs: std::mem::take(&mut replay_report.replacement_outputs),
                 output_recovery: OutputPoiRecoveryRequest {
                     authority: self.authority,
                     db: self.db,

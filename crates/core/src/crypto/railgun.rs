@@ -145,8 +145,20 @@ impl Address {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+/// Encoded RAILGUN viewing material. Treat the entire payload as a secret.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ShareableViewingKey(Bytes);
+
+impl std::fmt::Debug for ShareableViewingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShareableViewingKey(<redacted>)")
+    }
+}
+
+/// Import failures deliberately retain no decoder diagnostics or input fragments.
+#[derive(Debug, Error)]
+#[error("Invalid RAILGUN viewing key")]
+pub struct InvalidViewingKey;
 
 impl From<Bytes> for ShareableViewingKey {
     fn from(value: Bytes) -> Self {
@@ -154,7 +166,7 @@ impl From<Bytes> for ShareableViewingKey {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct ShareableViewingKeyPayload {
     #[serde(deserialize_with = "hex_array32::deserialize")]
     vpriv: [u8; 32],
@@ -165,7 +177,13 @@ struct ShareableViewingKeyPayload {
 impl TryFrom<&ShareableViewingKey> for ShareableViewingKeyPayload {
     type Error = RailgunError;
     fn try_from(viewing_key: &ShareableViewingKey) -> Result<Self, Self::Error> {
-        Ok(rmp_serde::from_slice(&viewing_key.0)?)
+        let bytes = viewing_key.0.as_ref();
+        let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
+        let payload = serde::Deserialize::deserialize(&mut decoder)?;
+        if decoder.position() != bytes.len() as u64 {
+            return Err(RailgunError::UnexpectedLength(bytes.len()));
+        }
+        Ok(payload)
     }
 }
 
@@ -175,8 +193,24 @@ impl ShareableViewingKey {
     }
 
     pub fn decode_viewing_key_data(&self) -> Result<ViewingKeyData, RailgunError> {
-        let key_data = ShareableViewingKeyPayload::try_from(self)?;
-        ViewingKeyData::from_packed_spending_public_key(key_data.vpriv, key_data.spub)
+        self.decode_parts().map(|(data, _)| data)
+    }
+
+    /// Imports an SDK hex key for scanning and proof maintenance. The second
+    /// value is the unpacked spending public key, which cannot sign spends.
+    /// Map any subsequent address derivation failure to [`InvalidViewingKey`] too.
+    pub fn import_hex(input: &str) -> Result<(ViewingKeyData, [U256; 2]), InvalidViewingKey> {
+        let bytes = input.parse::<Bytes>().map_err(|_| InvalidViewingKey)?;
+        Self(bytes).decode_parts().map_err(|_| InvalidViewingKey)
+    }
+
+    fn decode_parts(&self) -> Result<(ViewingKeyData, [U256; 2]), RailgunError> {
+        let payload = ShareableViewingKeyPayload::try_from(self)?;
+        let spending = unpack_spending_public_key(payload.spub)?;
+        Ok((
+            ViewingKeyData::from_spending_public_key(payload.vpriv, spending),
+            spending,
+        ))
     }
 
     pub fn derive_address(&self, chain: Option<(u8, u64)>) -> Result<Address, RailgunError> {

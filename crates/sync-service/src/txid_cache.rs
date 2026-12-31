@@ -47,8 +47,10 @@ use types::{
     TxidPublicCacheSyncState, TxidPublicCacheWritePermit,
 };
 
-pub(crate) use lookup::artifact_bounded_transactions_for_outer_hash;
-pub(crate) use lookup::validated_transactions_for_outer_hash;
+pub(crate) use lookup::{
+    artifact_bounded_transactions_for_outer_hash, artifact_bounded_transactions_matching,
+    validated_transactions_for_outer_hash, validated_transactions_matching,
+};
 pub(crate) use proof::{
     txid_public_artifact_bounded_proof, txid_public_proof_for_recovered_output,
     txid_public_proof_for_recovered_output_at_index,
@@ -110,6 +112,34 @@ pub(crate) async fn seed_verified_artifact_bound_for_test(
         .expect("insert test artifact checkpoint");
     manifest.write_to(&permit)?;
     Ok((bound_index, root))
+}
+
+/// Count page reads for explicitly registered test databases, including blocking pool reads.
+#[cfg(test)]
+pub(crate) static TRACKED_PAGE_READS: std::sync::Mutex<BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Promote the first row to latest-validated coverage and replace only the second
+/// row, leaving the rest of the artifact available under its original bound.
+#[cfg(test)]
+pub(crate) async fn change_txid_coverage_for_test(db: &DbStore, key: TxidPublicCacheKey<'_>) {
+    let cache = TxidPublicCache::new(db, key);
+    let permit = cache.begin_write().await;
+    let mut manifest = cache
+        .load_manifest()
+        .expect("load manifest")
+        .expect("seeded cache");
+    let mut page = manifest.pages[0]
+        .read(db, key)
+        .expect("seeded artifact page");
+    let mut row = page.rows.remove(1);
+    row.transaction.block_timestamp += 1;
+    let replacement = TxidPublicCachePage::from_rows(key, vec![row]).expect("replacement page");
+    manifest
+        .insert_or_replace_staged_page(&permit, &replacement)
+        .expect("replace row");
+    manifest.latest_validated_txid_index = Some(0);
+    manifest.write_to(&permit).expect("publish rows");
 }
 
 #[cfg(test)]

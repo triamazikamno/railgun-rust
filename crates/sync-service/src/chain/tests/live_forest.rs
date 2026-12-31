@@ -353,7 +353,7 @@ async fn created_output_ppoi_context_is_sent_after_sender_wallet_retires() {
     let submitter_task = driver.spawn(submitter_cancel.clone());
     assert_eq!(create.await.expect("create task"), Ok(1));
 
-    fixture.service.unregister_wallet(&sender).await;
+    fixture.service.unregister_wallet(&sender).await.unwrap();
     assert!(fixture.service.wallet.read().await.is_none());
     fixture
         .service

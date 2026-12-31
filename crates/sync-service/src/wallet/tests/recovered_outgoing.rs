@@ -1,4 +1,33 @@
 use super::*;
+use crate::wallet::pending_output_poi::pending_output_poi_handoff_context;
+
+fn assert_no_single_commitment_handoff(
+    store: &DbStore,
+    cfg: &WalletConfig,
+    list_key: FixedBytes<32>,
+    recovered: &PendingOutputPoiContextRecord,
+) {
+    assert!(pending_output_poi_handoff_context(recovered, &[list_key]).is_none());
+    let observed = recovered
+        .observation
+        .as_ref()
+        .expect("recovered observation");
+    let observation = CommitmentObservation {
+        tree: observed.output_tree.try_into().expect("output tree"),
+        position: observed.output_position,
+        commitment: U256::from_be_bytes(recovered.output_commitment.0),
+        source: UtxoSource {
+            tx_hash: observed.tx_hash,
+            block_number: observed.block_number,
+            block_timestamp: observed.block_timestamp,
+        },
+    };
+    assert!(
+        prepare_pending_output_poi_tentative_candidates(store, cfg, &[list_key], &[observation],)
+            .expect("check tentative handoff")
+            .is_empty()
+    );
+}
 
 #[tokio::test]
 async fn recovered_outgoing_siblings_submit_once_and_preserve_ordinary_behavior() {
@@ -14,6 +43,8 @@ async fn recovered_outgoing_siblings_submit_once_and_preserve_ordinary_behavior(
     cfg.cache_key = test_cache_key("wallet-recovered-outgoing-group");
     let group = recovered_outgoing_pending_group(&cfg, list_key);
     seed_recovered_outgoing_pending_group(&store, &cfg, &group);
+    let recovered = &group[0];
+    assert_no_single_commitment_handoff(&store, &cfg, list_key, recovered);
     let ordinary =
         external_pending_output_record(&cfg, 0xd5, list_key, PendingOutputPoiRole::Recipient);
     store
@@ -40,11 +71,7 @@ async fn recovered_outgoing_siblings_submit_once_and_preserve_ordinary_behavior(
     .await;
 
     assert_eq!(submitted, 3);
-    assert_eq!(
-        submitter.calls().len(),
-        2,
-        "one grouped and one ordinary RPC"
-    );
+    assert_group_and_ordinary_submissions(&submitter, recovered, &ordinary, list_key);
     for record in group.iter().chain(std::iter::once(&ordinary)) {
         let current = store
             .get_pending_output_poi_context(
@@ -71,6 +98,31 @@ async fn recovered_outgoing_siblings_submit_once_and_preserve_ordinary_behavior(
 
     drop(store);
     fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+fn assert_group_and_ordinary_submissions(
+    submitter: &RecordingPendingOutputPoiSubmitter,
+    recovered: &PendingOutputPoiContextRecord,
+    ordinary: &PendingOutputPoiContextRecord,
+    list_key: FixedBytes<32>,
+) {
+    let calls = submitter.calls();
+    assert_eq!(calls.len(), 2, "one grouped and one ordinary RPC");
+    let proof = recovered.pre_transaction_pois_per_txid_leaf_per_list[&list_key]
+        .values()
+        .next()
+        .expect("grouped proof");
+    assert!(calls.contains(&(
+        proof.blinded_commitments_out[0],
+        recovered.txid_merkleroot_index.expect("indexed proof"),
+        0,
+    )));
+    let ordinary_observation = ordinary.observation.as_ref().expect("ordinary observation");
+    assert!(calls.contains(&(
+        ordinary.output_commitment,
+        ordinary_observation.output_tree,
+        ordinary_observation.output_position,
+    )));
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use crate::wallet::{
     Instant, OUTPUT_POI_RECOVERY_SUBMITTED_RETRY_AFTER, OUTPUT_POI_RECOVERY_TRANSIENT_RETRY_AFTER,
     OutputPoiRecoveryRequest, OutputPoiRecoveryStatus, OwnedPoiPrivateDelta,
     PENDING_OUTPUT_POI_SUBMITTED_RETRY_AFTER, PoiPrivateApplyOutcome, PoiStatus, PoiStatusReader,
-    PreTransactionPoiMap, SenderCandidateUnshieldUpdateDelta,
+    PreTransactionPoiMap, PublicPoiCorpusHandle, SenderCandidateUnshieldUpdateDelta,
     SenderCandidateUnshieldValidatedDelta, SenderTransactionCandidate,
     SenderTransactionCandidateUnshield, TransactProofRoute, U256, WalletPrivateRemoteError,
     apply_poi_private_delta, blinded_commitment_type, debug, now_epoch_secs, warn,
@@ -166,6 +166,7 @@ pub(in crate::wallet) fn sender_candidate_after_unshield_validation(
     candidate: &SenderTransactionCandidate,
     unshield: &SenderTransactionCandidateUnshield,
     validated: &BTreeSet<FixedBytes<32>>,
+    retain_change: bool,
 ) -> Result<Option<SenderTransactionCandidate>, SenderTransactionCandidateError> {
     let remaining = unshield
         .railgun_txids
@@ -173,7 +174,12 @@ pub(in crate::wallet) fn sender_candidate_after_unshield_validation(
         .copied()
         .filter(|txid| !validated.contains(txid))
         .collect();
-    sender_candidate_with_remaining_unshield(candidate, remaining, unshield.outputs_handed_off)
+    let next = sender_candidate_with_remaining_unshield(
+        candidate,
+        remaining,
+        unshield.outputs_handed_off,
+    )?;
+    Ok(next.or_else(|| retain_change.then(|| candidate.change_evidence())))
 }
 
 /// The candidate keeping only `remaining` unshield TXIDs, or `None` when it retires because no
@@ -264,16 +270,14 @@ pub(super) fn eligible_sender_unshield_txids(
 
 /// Blinded commitments of qualified unshield inputs the local corpus marks Shield-blocked on an
 /// active list. Stored statuses of spent inputs are never refreshed, so they can miss the block.
-/// Empty when the corpus is not local or the read fails.
+/// A failed read leaves the input eligibility unknown.
 pub(super) async fn corpus_shield_blocked_unshield_inputs(
-    request: &OutputPoiRecoveryRequest<'_>,
-    proof_source_resolution: &OutputPoiProofSourceResolution,
+    corpus: &PublicPoiCorpusHandle,
+    chain_id: u64,
+    active_list_keys: &[FixedBytes<32>],
     qualified: &[QualifiedSenderTransaction],
     wallet_nullifiers: &WalletNullifierIndex<'_>,
-) -> BTreeSet<FixedBytes<32>> {
-    let OutputPoiProofSourceResolution::Local { corpus, .. } = proof_source_resolution else {
-        return BTreeSet::new();
-    };
+) -> Option<BTreeSet<FixedBytes<32>>> {
     let datas = qualified
         .iter()
         .map(|transaction| &transaction.public_row.transaction)
@@ -292,31 +296,31 @@ pub(super) async fn corpus_shield_blocked_unshield_inputs(
         })
         .collect::<Vec<_>>();
     if datas.is_empty() {
-        return BTreeSet::new();
+        return Some(BTreeSet::new());
     }
     let _revision_fence = corpus.revision_read_fence().await;
-    let Ok(statuses) = corpus
+    let statuses = corpus
         .status_reader()
         .pois_per_list(
             DEFAULT_TXID_VERSION,
             EVM_CHAIN_TYPE,
-            request.cfg.chain.chain_id,
-            request.active_list_keys,
+            chain_id,
+            active_list_keys,
             &datas,
         )
         .await
-    else {
-        return BTreeSet::new();
-    };
-    statuses
-        .into_iter()
-        .filter(|(_, per_list)| {
-            per_list
-                .values()
-                .any(|status| *status == PoiStatus::ShieldBlocked)
-        })
-        .map(|(blinded_commitment, _)| blinded_commitment)
-        .collect()
+        .ok()?;
+    Some(
+        statuses
+            .into_iter()
+            .filter(|(_, per_list)| {
+                per_list
+                    .values()
+                    .any(|status| *status == PoiStatus::ShieldBlocked)
+            })
+            .map(|(blinded_commitment, _)| blinded_commitment)
+            .collect(),
+    )
 }
 
 /// Unshield TXIDs Valid on every active list in the local corpus; `None` when the read failed.
@@ -542,14 +546,14 @@ impl<'r> SenderUnshieldRun<'r> {
         if target == stored {
             return Some(candidate);
         }
-        let outputs_handed_off = candidate
+        let handed_off = candidate
             .unshield
             .as_ref()
             .is_some_and(|unshield| unshield.outputs_handed_off);
-        let Ok(replacement) = sender_candidate_with_remaining_unshield(
+        let Ok(mut replacement) = sender_candidate_with_remaining_unshield(
             &candidate,
             target.iter().copied().collect(),
-            outputs_handed_off,
+            handed_off,
         ) else {
             self.report.needs_attention = self
                 .report
@@ -557,14 +561,36 @@ impl<'r> SenderUnshieldRun<'r> {
                 .saturating_add(self.eligible_count);
             return None;
         };
+        if replacement.is_none() && self.change_needs_notes(&candidate).await {
+            replacement = Some(candidate.change_evidence());
+        }
         let delta = OwnedPoiPrivateDelta::SenderCandidateUnshieldUpdate(
             SenderCandidateUnshieldUpdateDelta {
+                expected_corpus: self.proof_source_resolution.expected_corpus_revision()?,
+                active_list_keys: self.request.active_list_keys.to_vec(),
                 expected_candidate: candidate,
                 public_data_fence: self.public_data_fence.clone(),
                 replacement: replacement.clone(),
             },
         );
         self.apply_update(delta, replacement, 0).await
+    }
+
+    /// Reconsider sibling notes only when the last unshield would be removed.
+    async fn change_needs_notes(&self, candidate: &SenderTransactionCandidate) -> bool {
+        candidate.outputs.iter().any(|output| output.note.is_some())
+            && !matches!(
+                super::sender_output_status(
+                    self.request,
+                    candidate,
+                    self.proof_source_resolution,
+                    self.public_data_fence
+                )
+                .await,
+                super::SenderOutputStatus::Valid {
+                    retain_change: false
+                }
+            )
     }
 
     /// Completes the `completed` unshield TXIDs, which are Valid locally. Returns the candidate to
@@ -577,14 +603,16 @@ impl<'r> SenderUnshieldRun<'r> {
         if completed.is_empty() {
             return Some(candidate);
         }
-        // `valid` is nonempty only after a read from this local corpus.
-        let OutputPoiProofSourceResolution::Local { corpus, .. } = self.proof_source_resolution
-        else {
-            return None;
-        };
         let unshield = candidate.unshield.as_ref()?;
-        let Ok(next) = sender_candidate_after_unshield_validation(&candidate, unshield, completed)
-        else {
+        let retain_change = unshield.outputs_handed_off
+            && completed.len() == unshield.railgun_txids.len()
+            && self.change_needs_notes(&candidate).await;
+        let Ok(next) = sender_candidate_after_unshield_validation(
+            &candidate,
+            unshield,
+            completed,
+            retain_change,
+        ) else {
             self.report.needs_attention = self
                 .report
                 .needs_attention
@@ -593,9 +621,12 @@ impl<'r> SenderUnshieldRun<'r> {
         };
         let delta = OwnedPoiPrivateDelta::SenderCandidateUnshieldValidated(
             SenderCandidateUnshieldValidatedDelta {
+                retain_change,
                 expected_candidate: candidate,
                 validated_txids: completed.iter().copied().collect(),
-                corpus: corpus.clone(),
+                expected_corpus: self.proof_source_resolution.expected_corpus_revision()?,
+                active_list_keys: self.request.active_list_keys.to_vec(),
+                public_data_fence: self.public_data_fence.clone(),
             },
         );
         self.apply_update(delta, next, completed.len()).await

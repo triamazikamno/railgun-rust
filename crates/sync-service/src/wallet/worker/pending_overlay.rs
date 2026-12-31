@@ -21,6 +21,9 @@ impl WalletActorLoop<'_> {
         else {
             return;
         };
+        if !self.cfg.proof_maintenance {
+            return;
+        }
         if !tentative_observations.is_empty() {
             self.schedule_tentative_pending_output_pois(&tentative_observations);
         }

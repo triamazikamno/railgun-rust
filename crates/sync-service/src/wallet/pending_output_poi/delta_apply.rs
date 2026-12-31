@@ -241,6 +241,9 @@ pub(super) async fn apply_poi_private_delta_inline(
         OwnedPoiPrivateDelta::SenderCandidateReconstruction(delta) => {
             apply_sender_candidate_reconstruction(turn, delta).await
         }
+        OwnedPoiPrivateDelta::PassiveSenderRetirements(delta) => {
+            sender_candidate::apply_passive_sender_retirements(turn, delta).await
+        }
         OwnedPoiPrivateDelta::SenderCandidateLocallyValid(delta) => {
             apply_sender_candidate_locally_valid(turn, delta).await
         }

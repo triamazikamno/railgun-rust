@@ -424,16 +424,19 @@ impl WalletPrivatePoiClients {
         CheckFuture: std::future::Future<Output = Result<bool, CheckError>>,
     {
         self.effects
-            .run(check_subject, || {
-                self.handoff.hand_off_single_commitment_proofs(
-                    intent,
-                    txid_version,
-                    chain_type,
-                    chain_id,
-                    context,
-                    utxo_tree_out,
-                    utxo_position_out,
-                )
+            .run(check_subject, || async {
+                let _submission = self.effects.gate.authority.begin_ppoi_submission();
+                self.handoff
+                    .hand_off_single_commitment_proofs(
+                        intent,
+                        txid_version,
+                        chain_type,
+                        chain_id,
+                        context,
+                        utxo_tree_out,
+                        utxo_position_out,
+                    )
+                    .await
             })
             .await
     }
@@ -460,15 +463,18 @@ impl WalletPrivatePoiClients {
             None => self.submit.as_ref(),
         };
         self.effects
-            .run(check_subject, || {
-                submitter.submit_transact_proof(
-                    txid_version,
-                    chain_type,
-                    chain_id,
-                    list_key,
-                    txid_merkleroot_index,
-                    poi,
-                )
+            .run(check_subject, || async {
+                let _submission = self.effects.gate.authority.begin_ppoi_submission();
+                submitter
+                    .submit_transact_proof(
+                        txid_version,
+                        chain_type,
+                        chain_id,
+                        list_key,
+                        txid_merkleroot_index,
+                        poi,
+                    )
+                    .await
             })
             .await
     }

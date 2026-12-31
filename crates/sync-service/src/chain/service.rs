@@ -5,7 +5,7 @@ use super::{
     ChainError, ChainHandle, ChainPublicDataPlane, ChainService, DbStore, GlobalPoiPolicy,
     IndexedWalletArtifactPageOutcome, IndexedWalletArtifactSession,
     IndexedWalletCatchUpSourceOrder, IndexedWalletPage, IndexedWalletPageKind, Instant, JoinHandle,
-    MerkleForestDbExt, Mutex, Ordering, Provider, ProviderHandle, PublicDataPlaneDiagnosticKind,
+    MerkleForestDbExt, Ordering, Provider, ProviderHandle, PublicDataPlaneDiagnosticKind,
     PublicDataPlaneHandle, PublicScanRange, PublicScanReadScope, PublicScanSource, QueryRpcPool,
     QuickSyncClient, RwLock, SyncProgressSender, WalletBackfillFinishResult,
     WalletBackfillRejectReason, WalletBackfillResetResult, WalletBackfillStartResult, WalletConfig,
@@ -92,7 +92,6 @@ pub(crate) struct PreparedChainService {
     snapshot_path: std::path::PathBuf,
     backfill_rx: mpsc::Receiver<BackfillRequest>,
     poi_submitter: ChainPoiSubmitterDriver,
-    cancel: CancellationToken,
 }
 
 impl PreparedChainService {
@@ -106,8 +105,8 @@ impl PreparedChainService {
             snapshot_path,
             backfill_rx,
             poi_submitter,
-            cancel,
         } = self;
+        let cancel = service.cancel.clone();
         *service
             .poi_submitter_task
             .lock()
@@ -144,7 +143,7 @@ impl PreparedChainService {
             service.public_data_plane.runtime_lease(),
         );
         spawn_backfill_loop(
-            Arc::clone(&service),
+            &service,
             backfill_rx,
             rpcs,
             archive_provider,
@@ -246,7 +245,6 @@ impl ChainService {
         let (forest_last_tx, forest_last_rx) = watch::channel(last_processed);
         let (live_log_tx, _live_log_rx) = broadcast::channel(64);
         let (backfill_tx, backfill_rx) = mpsc::channel(128);
-        let cancel = CancellationToken::new();
         let public_data_plane =
             new_chain_public_data_plane(&db, &chain, &poi_policy, runtime_lease)?;
         let (poi_submitter, poi_submitter_driver) =
@@ -264,8 +262,9 @@ impl ChainService {
             backfill_tx,
             archive_provider: archive_provider.clone(),
             wallet: RwLock::new(None),
-            wallet_registration_gate: Mutex::new(()),
-            cancel: cancel.clone(),
+            backfill_task: std::sync::Mutex::new(None),
+            wallet_registration_gate: Arc::default(),
+            cancel: CancellationToken::new(),
             live_log_task: std::sync::Mutex::new(None),
             poi_submitter,
             poi_submitter_task: std::sync::Mutex::new(None),
@@ -289,7 +288,6 @@ impl ChainService {
             snapshot_path,
             backfill_rx,
             poi_submitter: poi_submitter_driver,
-            cancel,
         })
     }
 
@@ -400,13 +398,13 @@ impl ChainService {
 
     pub async fn shutdown(&self) {
         self.begin_shutdown();
-        let _registration_guard = self.wallet_registration_gate.lock().await;
+        let mut retirement = self.wallet_registration_gate.lock().await;
         let registration = self.wallet.write().await.take();
         if let Some(registration) = registration {
             let cache_key = registration.cfg.cache_key.clone();
             Self::begin_wallet_shutdown(&registration);
             if let Err(err) = self
-                .finish_wallet_retirement(cache_key.as_str(), registration)
+                .finish_wallet_retirement(&mut retirement, registration)
                 .await
             {
                 warn!(?err, cache_key = %cache_key, "wallet shutdown cleanup failed");

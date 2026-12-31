@@ -388,12 +388,10 @@ async fn authorized_pending_output_submission_cancels_without_mutating_context()
         })
         .expect("open db"),
     );
-    let chain_id = 1;
     let list_key = FixedBytes::from([0xb2; 32]);
     let mut cfg = wallet_config(U256::ZERO);
     cfg.cache_key = test_cache_key("wallet-1");
     let wallet_utxo = test_wallet_utxo(8);
-    let output_commitment = wallet_utxo.utxo.poi.commitment;
     let pending = matching_pending_output_record(&cfg, &wallet_utxo, list_key);
     store
         .put_pending_output_poi_context(&pending)
@@ -432,33 +430,35 @@ async fn authorized_pending_output_submission_cancels_without_mutating_context()
         .await
         .expect("submission started")
         .expect("submission start signal");
+    let active = handle.subscribe_ppoi_submissions();
+    assert_eq!(*active.borrow(), 1);
     cancel.cancel();
     release_tx.send(()).expect("release submitter");
 
     assert_eq!(task.await.expect("submission task"), 0);
+    assert_eq!(*active.borrow(), 0, "cancelled handoff no longer active");
     assert_eq!(submitter.calls(), [] as [(FixedBytes<32>, u64, u64); 0]);
+    assert_no_submission_evidence(&store, &pending);
+
+    drop(store);
+    fs::remove_dir_all(root_dir).expect("remove temp db dir");
+}
+
+fn assert_no_submission_evidence(store: &DbStore, pending: &PendingOutputPoiContextRecord) {
+    let chain = pending.chain_id;
+    let wallet = pending.wallet_id.as_str();
+    let output = &pending.output_commitment;
     let loaded = store
-        .get_pending_output_poi_context(
-            chain_id,
-            test_cache_key("wallet-1").as_str(),
-            &output_commitment,
-        )
+        .get_pending_output_poi_context(chain, wallet, output)
         .expect("load pending context")
         .expect("pending context present");
     assert_eq!(loaded.submitted_poi_list_keys, [] as [FixedBytes<32>; 0]);
     assert!(
         store
-            .get_output_poi_recovery(
-                chain_id,
-                test_cache_key("wallet-1").as_str(),
-                &output_commitment,
-            )
+            .get_output_poi_recovery(chain, wallet, output)
             .expect("load recovery")
             .is_none()
     );
-
-    drop(store);
-    fs::remove_dir_all(root_dir).expect("remove temp db dir");
 }
 
 #[tokio::test]

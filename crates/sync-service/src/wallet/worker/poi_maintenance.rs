@@ -132,7 +132,6 @@ impl WalletActorLoop<'_> {
             return false;
         };
 
-        let client = self.poi_runtime.public_client().clone();
         PoiMaintenanceJob {
             handle: self.worker_handle.clone(),
             cancel: self.cancel.clone(),
@@ -146,9 +145,7 @@ impl WalletActorLoop<'_> {
             public_data_plane: self.public_data_plane.clone(),
             http_client: self.http_client.clone(),
             indexed_artifact_source: self.indexed_artifact_source.clone(),
-            poi_client: client,
-            poi_is_indexed: self.poi_runtime.is_indexed_artifacts(),
-            poi_wallet_read_fallback: self.poi_runtime.wallet_read_fallback_enabled(),
+            poi_runtime: self.poi_runtime.clone(),
             poi_submitter: self.poi_submitter.clone(),
             forest: Arc::clone(&self.forest),
             utxos: Arc::clone(&self.utxos),
@@ -252,9 +249,7 @@ struct PoiMaintenanceJob {
     http_client: Option<reqwest::Client>,
     indexed_artifact_source: Option<IndexedArtifactSourceConfig>,
     /// Shared POI runtime (client + policy); not held across actor turns as a permit.
-    poi_client: PoiRpcClient,
-    poi_is_indexed: bool,
-    poi_wallet_read_fallback: bool,
+    poi_runtime: WalletPoiRuntime,
     /// Receives the job's single-commitment PPOI handoffs.
     poi_submitter: ChainPoiSubmitterHandle,
     forest: Arc<RwLock<MerkleForest>>,
@@ -269,7 +264,7 @@ struct PoiMaintenanceJob {
 }
 
 /// What a finished POI maintenance job reports back to the actor.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct PoiMaintenanceOutcome {
     pub(super) recovered: usize,
     pub(super) candidate_report: SenderCandidateRecoveryReport,
@@ -323,28 +318,14 @@ impl PoiMaintenanceJob {
         .with_apply_client(&self.apply_client);
         let private_poi = WalletPrivatePoiClients::new(
             authority.remote_authority(),
-            self.poi_client.clone(),
+            self.poi_runtime.public_client().clone(),
             Arc::new(self.poi_submitter.clone()),
         )
         .with_submission_routing(
             self.poi_submitter.submission_routing().cloned(),
             self.forced_deferrals,
         );
-        // Reconstruct runtime view for authorized helpers.
-        let poi_runtime = if self.poi_is_indexed {
-            WalletPoiRuntime::IndexedArtifacts {
-                client: self.poi_client,
-                wallet_read_fallback: if self.poi_wallet_read_fallback {
-                    PoiProxyFallback::OnCorpusUnavailable
-                } else {
-                    PoiProxyFallback::Disabled
-                },
-            }
-        } else {
-            WalletPoiRuntime::PoiProxy {
-                client: self.poi_client,
-            }
-        };
+        let poi_runtime = self.poi_runtime;
         let client = poi_runtime.public_client();
 
         // Local-only mark-valid under short permits (no remote).
@@ -406,6 +387,32 @@ impl PoiMaintenanceJob {
             "poi maintenance pending verification complete"
         );
 
+        let run = OutputPoiRecoveryRun {
+            authority: &authority,
+            db: self.db.as_ref(),
+            cache_store: self.cache_store.as_ref(),
+            cfg: &self.cfg,
+            public_data_plane: &self.public_data_plane,
+            http_client: self.http_client.as_ref(),
+            indexed_artifact_source: self.indexed_artifact_source.as_ref(),
+            poi_runtime: &poi_runtime,
+            forest: &self.forest,
+            utxos: &self.utxos,
+            client,
+            private_poi: &private_poi,
+            active_list_keys: &self.active_poi_list_keys,
+            force_retry: self.force_output_poi_recovery,
+            unshield_attempts: &self.unshield_attempts,
+        };
+        if !self.cfg.proof_maintenance {
+            return PoiMaintenanceOutcome {
+                recovery_error: run.retire_locally_valid_senders().await.err(),
+                verified_completed: pending_verification.completed,
+                verified_errors: pending_verification.errors,
+                ..PoiMaintenanceOutcome::default()
+            };
+        }
+
         let forced_pending_attempts = if self.force_output_poi_recovery {
             force_resubmit_matching_pending_output_pois_authorized(
                 &authority,
@@ -422,25 +429,7 @@ impl PoiMaintenanceJob {
             0
         };
 
-        let recovery = (OutputPoiRecoveryRun {
-            authority: &authority,
-            db: self.db.as_ref(),
-            cache_store: self.cache_store.as_ref(),
-            cfg: &self.cfg,
-            public_data_plane: &self.public_data_plane,
-            http_client: self.http_client.as_ref(),
-            indexed_artifact_source: self.indexed_artifact_source.as_ref(),
-            poi_runtime: &poi_runtime,
-            forest: &self.forest,
-            utxos: &self.utxos,
-            client,
-            private_poi: &private_poi,
-            active_list_keys: &self.active_poi_list_keys,
-            force_retry: self.force_output_poi_recovery,
-            unshield_attempts: &self.unshield_attempts,
-        })
-        .recover_missing()
-        .await;
+        let recovery = run.recover_missing().await;
 
         let force_submission_retry = self.force_output_poi_recovery
             && recovery.error.is_none()
