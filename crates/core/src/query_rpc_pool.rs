@@ -8,6 +8,13 @@ use url::Url;
 
 use crate::provider::connect_reqwest_capped;
 
+/// How long an endpoint may send nothing before its request fails. This is not
+/// a limit on the whole request, so a long response that keeps arriving is fine.
+#[cfg(not(test))]
+const RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const RPC_READ_TIMEOUT: Duration = Duration::from_millis(200);
+
 #[derive(Clone)]
 pub struct ProviderHandle {
     pub index: usize,
@@ -77,14 +84,21 @@ pub struct QueryRpcPool {
 }
 
 impl QueryRpcPool {
+    /// Creates a pool with its own HTTP client, which fails a request once its
+    /// endpoint has sent nothing for 30 seconds. That client does not use the
+    /// application's Tor or proxy settings; use [`Self::with_http_client`] or
+    /// [`Self::with_http_clients`] where those apply.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the HTTP client cannot be built, as [`reqwest::Client::new`] does.
     #[must_use]
     pub fn new(urls: Vec<Url>, cooldown: Duration) -> Self {
-        let mut pool = Self::with_http_clients(
-            urls.into_iter()
-                .map(|url| (url, reqwest::Client::new()))
-                .collect(),
-            cooldown,
-        );
+        let client = reqwest::Client::builder()
+            .read_timeout(RPC_READ_TIMEOUT)
+            .build()
+            .expect("build query RPC HTTP client");
+        let mut pool = Self::with_http_client(urls, cooldown, client);
         // Only pools given a caller's client report one.
         pool.http_client = None;
         pool
@@ -382,6 +396,21 @@ mod tests {
         assert!(!pool.archive_admitted());
         pool.set_archive_admission(RpcAdmission::Admitted);
         assert!(pool.archive_admitted());
+    }
+
+    #[tokio::test]
+    async fn endpoint_that_never_answers_fails_the_call() {
+        // The kernel accepts connections for a listening socket, and nothing reads them.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind rpc server");
+        let url = Url::parse(&format!("http://{}", listener.local_addr().expect("addr")))
+            .expect("rpc url");
+        let pool = QueryRpcPool::new(vec![url], Duration::from_secs(1));
+        let handle = pool.random_provider().expect("provider");
+
+        tokio::time::timeout(Duration::from_secs(5), handle.provider.get_chain_id())
+            .await
+            .expect("the call ends on its own")
+            .expect_err("the endpoint never answers");
     }
 
     /// Answers every JSON-RPC request with `0x1` and reports the request's

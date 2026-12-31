@@ -39,6 +39,8 @@ pub enum SnarkProofError {
         expected: usize,
         vk_len: usize,
     },
+    #[error("unshield railgun txid must fit in 32 bytes, got {len}")]
+    InvalidUnshieldTxidLen { len: usize },
     #[error("groth16 verify failed")]
     VerifyFailed,
 }
@@ -312,12 +314,18 @@ impl Prover {
         let pvk = self.pvk(max_inputs, max_outputs);
 
         let proof = proof_data.snark_proof.try_into_ark()?;
+        let unshield_txid = &proof_data.railgun_txid_if_has_unshield;
+        let unshield_txid = U256::try_from_be_slice(unshield_txid).ok_or(
+            SnarkProofError::InvalidUnshieldTxidLen {
+                len: unshield_txid.len(),
+            },
+        )?;
 
         let public_inputs = build_poi_public_signals(
             max_inputs,
             max_outputs,
             U256::from_be_bytes(proof_data.txid_merkleroot.0),
-            U256::from_be_slice(proof_data.railgun_txid_if_has_unshield.iter().as_slice()),
+            unshield_txid,
             &proof_data
                 .blinded_commitments_out
                 .iter()

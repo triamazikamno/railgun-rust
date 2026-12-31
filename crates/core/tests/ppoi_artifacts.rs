@@ -1,5 +1,5 @@
 use alloy::primitives::{FixedBytes, U256};
-use broadcaster_core::crypto::snark_proof::Prover;
+use broadcaster_core::crypto::snark_proof::{Prover, SnarkProofError};
 use broadcaster_core::transact::{MERKLE_ZERO_VALUE, PreTxPoi};
 use serde::Deserialize;
 
@@ -79,6 +79,23 @@ fn current_ppoi_proofs_verify_and_bind_public_signals() {
             );
         }
     }
+}
+
+#[test]
+fn oversized_unshield_txid_is_an_error_instead_of_a_panic() {
+    let verifier = Prover::new().expect("prepare current PPOI verification keys");
+    let mut fixture: Fixture = serde_json::from_str(include_str!("fixtures/ppoi_3x3.json"))
+        .expect("decode synthetic PPOI fixture");
+    // Requests carry this field as unchecked bytes.
+    fixture.pre_tx_poi.railgun_txid_if_has_unshield = vec![0xab; 33].into();
+    assert!(matches!(
+        verifier.verify(
+            fixture.input_count,
+            fixture.output_count,
+            &fixture.pre_tx_poi
+        ),
+        Err(SnarkProofError::InvalidUnshieldTxidLen { len: 33 })
+    ));
 }
 
 #[test]

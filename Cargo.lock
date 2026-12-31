@@ -1942,6 +1942,7 @@ dependencies = [
  "aes-gcm",
  "alloy",
  "alloy-provider",
+ "alloy-sol-types",
  "alloy-transport",
  "ark-bn254",
  "ark-ed-on-bn254",

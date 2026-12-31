@@ -11,6 +11,7 @@ use alloy::hex;
 use alloy::primitives::{Address, Bytes, FixedBytes, Signature, U256};
 use alloy::serde::{OtherFields, WithOtherFields};
 use alloy::sol_types::SolCall;
+use alloy_sol_types::abi::AbiDecoderConfig;
 use ruint::uint;
 
 use crate::contracts::railgun::{
@@ -50,6 +51,8 @@ pub enum TransactError {
     PlaintextTooShort { len: usize },
     #[error("token hash invalid")]
     InvalidTokenHash,
+    #[error("fee note does not match the first commitment")]
+    FeeCommitmentMismatch,
     #[error("json parse error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("abi decode error: {0}")]
@@ -521,6 +524,7 @@ pub struct FeeNoteAssuranceContext {
 pub struct ParsedTransactTransaction {
     pub railgun_txid: U256,
     pub utxo_tree_in: u64,
+    pub nullifiers: Vec<FixedBytes<32>>,
     pub tx_nullifiers_len: usize,
     pub tx_commitments_out_len: usize,
     pub has_unshield: bool,
@@ -592,6 +596,7 @@ impl ParsedTransactTransaction {
         Ok(Self {
             railgun_txid,
             utxo_tree_in: transaction.boundParams.treeNumber.into(),
+            nullifiers: transaction.nullifiers.clone(),
             tx_nullifiers_len: transaction.nullifiers.len(),
             tx_commitments_out_len: transaction.commitments.len(),
             has_unshield: transaction.boundParams.unshield != 0,
@@ -610,29 +615,34 @@ pub fn parse_transact_calldata(
             len: calldata.len(),
         });
     }
-    let (transactions, action_data) = if let Ok(call) = transactCall::abi_decode(calldata) {
-        (call._transactions, None)
-    } else if let Ok(call) = relayCall::abi_decode(calldata) {
-        (call._transactions, Some(call._actionData))
-    } else if let Ok((transactions, action_data)) =
-        RelayAdapt7702::executeCall::abi_decode(calldata)
-            .map(|call| (call._transactions, call._actionData))
-            .or_else(|_| {
-                executeCall::abi_decode(calldata).map(|call| (call._transactions, call._actionData))
-            })
-    {
-        let action_data = ActionData {
-            random: FixedBytes::ZERO,
-            requireSuccess: action_data.requireSuccess,
-            minGasLimit: action_data.minGasLimit,
-            calls: action_data.calls,
+    // Offsets can overlap, so 39 KB of calldata could decode to 2 GB. Without
+    // overlaps, decoding needs less memory than the calldata's length.
+    let config = AbiDecoderConfig::new().memory_limit(calldata.len());
+    let (transactions, action_data) =
+        if let Ok(call) = transactCall::abi_decode_with_config(calldata, config) {
+            (call._transactions, None)
+        } else if let Ok(call) = relayCall::abi_decode_with_config(calldata, config) {
+            (call._transactions, Some(call._actionData))
+        } else if let Ok((transactions, action_data)) =
+            RelayAdapt7702::executeCall::abi_decode_with_config(calldata, config)
+                .map(|call| (call._transactions, call._actionData))
+                .or_else(|_| {
+                    executeCall::abi_decode_with_config(calldata, config)
+                        .map(|call| (call._transactions, call._actionData))
+                })
+        {
+            let action_data = ActionData {
+                random: FixedBytes::ZERO,
+                requireSuccess: action_data.requireSuccess,
+                minGasLimit: action_data.minGasLimit,
+                calls: action_data.calls,
+            };
+            (transactions, Some(action_data))
+        } else {
+            return Err(TransactError::UnknownFunctionCall {
+                selector: hex::encode(&calldata[..4]),
+            });
         };
-        (transactions, Some(action_data))
-    } else {
-        return Err(TransactError::UnknownFunctionCall {
-            selector: hex::encode(&calldata[..4]),
-        });
-    };
 
     let tx0 = transactions
         .first()
@@ -673,37 +683,55 @@ pub fn parse_transact_calldata(
 
     decrypt_in_place_16b_iv(&key, &iv, &tag, &mut ct)?;
 
-    if ct.len() < 96 {
-        return Err(TransactError::PlaintextTooShort { len: ct.len() });
-    }
-
-    let mut token_hash = [0u8; 32];
-    token_hash.copy_from_slice(&ct[32..64]);
-    let mut random = [0u8; 16];
-    random.copy_from_slice(&ct[64..80]);
-    let mut value_bytes = [0u8; 16];
-    value_bytes.copy_from_slice(&ct[80..96]);
-
-    if token_hash[..12] != [0u8; 12] {
-        return Err(TransactError::InvalidTokenHash);
-    }
-    let fee_token = Address::from_slice(&token_hash[12..32]);
-    let fee_amount = U256::from_be_slice(&value_bytes);
-    let fee_note_npk: FixedBytes<32> = Note::npk_for(receiver_master_public_key, random).into();
+    let (fee_token, fee_note) = parse_fee_note(&ct, receiver_master_public_key, fee_commitment)?;
 
     Ok(ParsedTransactCalldata {
         fee_token,
-        fee_amount,
+        fee_amount: fee_note.value,
         railgun_txid,
         utxo_tree_in,
         fee_commitment,
-        fee_note_npk,
+        fee_note_npk: fee_note.npk.into(),
         tx_nullifiers_len: tx0_metadata.tx_nullifiers_len,
         tx_commitments_out_len: tx0_metadata.tx_commitments_out_len,
         transactions: parsed_transactions,
         action_data,
         fee_note_assurance: None,
     })
+}
+
+/// Reads the fee note from its decrypted `plaintext`, along with its token.
+/// The contract never checks the ciphertext, so a note that does not match its
+/// on-chain `commitment` can claim any fee.
+fn parse_fee_note(
+    plaintext: &[u8],
+    receiver_master_public_key: U256,
+    commitment: FixedBytes<32>,
+) -> Result<(Address, Note), TransactError> {
+    if plaintext.len() < 96 {
+        return Err(TransactError::PlaintextTooShort {
+            len: plaintext.len(),
+        });
+    }
+
+    let mut token_hash = [0u8; 32];
+    token_hash.copy_from_slice(&plaintext[32..64]);
+    let mut random = [0u8; 16];
+    random.copy_from_slice(&plaintext[64..80]);
+
+    if token_hash[..12] != [0u8; 12] {
+        return Err(TransactError::InvalidTokenHash);
+    }
+    let note = Note {
+        token_hash: U256::from_be_bytes(token_hash),
+        value: U256::from_be_slice(&plaintext[80..96]),
+        random,
+        npk: Note::npk_for(receiver_master_public_key, random),
+    };
+    if note.commitment() != U256::from_be_bytes(commitment.0) {
+        return Err(TransactError::FeeCommitmentMismatch);
+    }
+    Ok((Address::from_slice(&token_hash[12..32]), note))
 }
 
 #[cfg(test)]

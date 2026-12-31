@@ -222,6 +222,64 @@ fn parse_transact_extracts_fee_note_context_fields() {
 }
 
 #[test]
+fn parse_transact_rejects_fee_note_that_does_not_match_its_commitment() {
+    let viewing_key_data = sample_viewing_key_data();
+    let (_, mut transaction, _, _, _) = sample_transaction_and_params(None);
+    // The same recipient and token, but the note is really worth 1 instead of the claimed 42.
+    transaction.commitments[0] = Note::new_change(
+        viewing_key_data.master_public_key,
+        Address::from([0x22; 20]),
+        uint!(1_U256),
+        [0x55; 16],
+    )
+    .commitment()
+    .into();
+    let calldata = transactCall {
+        _transactions: vec![transaction],
+    }
+    .abi_encode();
+
+    assert!(matches!(
+        parse_transact_calldata(
+            &calldata,
+            &viewing_key_data.viewing_private_key,
+            viewing_key_data.master_public_key,
+            None,
+        ),
+        Err(TransactError::FeeCommitmentMismatch)
+    ));
+}
+
+#[test]
+fn parse_transact_rejects_offsets_that_all_point_at_one_transaction() {
+    let viewing_key_data = sample_viewing_key_data();
+    let (calldata, _, _, _, _) = sample_transaction_and_params(None);
+    let (selector, arguments) = calldata.split_at(4);
+    // The transaction follows the array's offset, its length and its only element's offset.
+    let transaction = &arguments[3 * 32..];
+    let parse_with_offsets = |count: usize| {
+        let word = |value: usize| U256::from(value).to_be_bytes::<32>();
+        let mut calldata = selector.to_vec();
+        calldata.extend(word(32));
+        calldata.extend(word(count));
+        calldata.extend(word(count * 32).repeat(count));
+        calldata.extend(transaction);
+        parse_transact_calldata(
+            &calldata,
+            &viewing_key_data.viewing_private_key,
+            viewing_key_data.master_public_key,
+            None,
+        )
+    };
+
+    parse_with_offsets(1).expect("a single offset parses");
+    assert!(matches!(
+        parse_with_offsets(64),
+        Err(TransactError::UnknownFunctionCall { .. })
+    ));
+}
+
+#[test]
 fn parse_transact_extracts_all_inner_transaction_metadata() {
     let viewing_key_data = sample_viewing_key_data();
     let (_, tx0, _, _, _) = sample_transaction_and_params(None);
