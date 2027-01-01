@@ -14,6 +14,7 @@ use num_traits::{One, Zero};
 use ruint::uint;
 use sha2::{Digest, Sha512};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 use broadcaster_core::crypto::ark_utils::prime_field_to_u256;
 use broadcaster_core::crypto::poseidon::poseidon;
@@ -61,6 +62,13 @@ pub struct WalletKeys {
     pub spending_private_key: [u8; 32],
     pub spending_public_key: [U256; 2],
     pub viewing: ViewingKeyData,
+}
+
+/// Wipe the spending key when keys are dropped so it doesn't linger in freed memory.
+impl Drop for WalletKeys {
+    fn drop(&mut self) {
+        self.spending_private_key.zeroize();
+    }
 }
 
 #[derive(Debug, Clone)]
