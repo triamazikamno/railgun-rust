@@ -474,7 +474,7 @@ impl ProverCacheBuildProgress {
 
 struct ProverCacheVariant {
     variant: String,
-    poi_shape: Option<(usize, usize)>,
+    is_poi: bool,
 }
 
 const EAGER_CACHE_MAX_COMMITMENTS: usize = 3;
@@ -489,17 +489,17 @@ fn select_eager_cache_variants(
         .into_iter()
         .map(|variant| ProverCacheVariant {
             variant,
-            poi_shape: None,
+            is_poi: false,
         })
         .collect::<Vec<_>>();
     variants.extend([
         ProverCacheVariant {
             variant: poi_variant_name(3, 3),
-            poi_shape: Some((3, 3)),
+            is_poi: true,
         },
         ProverCacheVariant {
             variant: poi_variant_name(13, 13),
-            poi_shape: Some((13, 13)),
+            is_poi: true,
         },
     ]);
     Ok((variants, railgun_variant_count))
@@ -867,7 +867,7 @@ pub async fn build_prover_cache_with_progress(
     for variant in &variants {
         progress.stage = ProverCacheBuildStage::BuildingVariant;
         progress.current_variant = Some(variant.variant.clone());
-        progress.current_variant_is_poi = Some(variant.poi_shape.is_some());
+        progress.current_variant_is_poi = Some(variant.is_poi);
         on_progress(progress.clone());
         match build_prover_variant_cache(source, db_store.clone(), cache_key.clone(), variant).await
         {
@@ -881,7 +881,7 @@ pub async fn build_prover_cache_with_progress(
                 warn!(
                     %error,
                     variant = %variant.variant,
-                    is_poi = variant.poi_shape.is_some(),
+                    is_poi = variant.is_poi,
                     failed_variants,
                     total_variants,
                     "prover cache variant failed; continuing"
@@ -929,7 +929,7 @@ async fn build_prover_variant_cache(
     let source = source.clone();
     let variant = ProverCacheVariant {
         variant: variant.variant.clone(),
-        poi_shape: variant.poi_shape,
+        is_poi: variant.is_poi,
     };
     tokio::task::spawn_blocking(move || {
         build_prover_variant_cache_blocking(
@@ -978,18 +978,9 @@ fn build_prover_variant_cache_blocking(
     let zkey_elapsed_ms = zkey_started.elapsed().as_millis();
 
     let module_started = Instant::now();
-    let store = variant
-        .poi_shape
-        .map_or_else(Store::default, |(max_inputs, max_outputs)| {
-            poi_witness_store(max_inputs, max_outputs)
-        });
-    let compiler = variant
-        .poi_shape
-        .map_or("default", |(max_inputs, max_outputs)| {
-            poi_witness_compiler_name(max_inputs, max_outputs)
-        });
+    let store = Store::default();
     let module_cache_hit = match db_store {
-        Some(db) => wasm_module_cache_exists(db, cache_key, &variant.variant, compiler, &wasm)
+        Some(db) => wasm_module_cache_exists(db, cache_key, &variant.variant, "default", &wasm)
             .map_err(|err| ProverError::WasmModule(err.to_string()))?,
         None => false,
     };
@@ -1002,7 +993,7 @@ fn build_prover_variant_cache_blocking(
                 cache_key,
                 &store,
                 &variant.variant,
-                compiler,
+                "default",
                 &wasm,
             )
             .map_err(|err| ProverError::WasmModule(err.to_string()))?,
@@ -1011,8 +1002,7 @@ fn build_prover_variant_cache_blocking(
     let module_elapsed_ms = module_started.elapsed().as_millis();
     info!(
         variant = %variant.variant,
-        is_poi = variant.poi_shape.is_some(),
-        compiler,
+        is_poi = variant.is_poi,
         wasm_read_elapsed_ms,
         zkey_elapsed_ms,
         zkey_cache_hit,
@@ -1151,7 +1141,6 @@ fn prove_poi_blocking(
         max_outputs,
         nullifiers = inputs.nullifiers.len(),
         commitments_out = inputs.commitments_out.len(),
-        wasm_compiler = poi_witness_compiler_name(max_inputs, max_outputs),
         "loading POI artifacts"
     );
     let variant = poi_variant_name(max_inputs, max_outputs);
@@ -1175,15 +1164,14 @@ fn prove_poi_blocking(
     let proof_matrices = [matrices.a, matrices.b, matrices.c];
 
     let module_started = Instant::now();
-    let mut store = poi_witness_store(max_inputs, max_outputs);
-    let compiler = poi_witness_compiler_name(max_inputs, max_outputs);
+    let mut store = Store::default();
     let cached_module = with_cache_lock(context.cache_lock, || {
         load_or_compile_wasm_module(
             context.db_store,
             context.cache_key,
             &store,
             &variant,
-            compiler,
+            "default",
             &wasm,
         )
         .map_err(|err| ProverError::WasmModule(err.to_string()))
@@ -1266,27 +1254,6 @@ const fn poi_circuit_size(inputs: &PoiProofInputs) -> (usize, usize) {
     }
 }
 
-fn poi_witness_store(max_inputs: usize, max_outputs: usize) -> Store {
-    if use_singlepass_poi_witness(max_inputs, max_outputs) {
-        return Store::new(wasmer::sys::EngineBuilder::new(
-            wasmer_compiler_singlepass::Singlepass::default(),
-        ));
-    }
-    Store::default()
-}
-
-const fn poi_witness_compiler_name(max_inputs: usize, max_outputs: usize) -> &'static str {
-    if use_singlepass_poi_witness(max_inputs, max_outputs) {
-        "singlepass"
-    } else {
-        "default"
-    }
-}
-
-const fn use_singlepass_poi_witness(max_inputs: usize, max_outputs: usize) -> bool {
-    max_inputs == 13 && max_outputs == 13
-}
-
 fn ark_proof_to_sol(proof: &Proof<Bn254>) -> SnarkProof {
     let a = G1Point {
         x: prime_field_to_u256(proof.a.x),
@@ -1344,7 +1311,7 @@ mod tests {
     use super::{
         ArtifactError, MERKLE_ZERO_VALUE, PoiProofInputs, PoiWitnessInputs, ProverCacheVariant,
         ProverError, ark_proof_to_snarkjs, build_prover_variant_cache_blocking,
-        poi_witness_compiler_name, select_eager_cache_variants, with_cache_lock,
+        select_eager_cache_variants, with_cache_lock,
     };
     use alloy::primitives::U256;
     use alloy::uint;
@@ -1456,12 +1423,6 @@ mod tests {
     }
 
     #[test]
-    fn poi_witness_uses_singlepass_for_large_recovery_circuit() {
-        assert_eq!(poi_witness_compiler_name(13, 13), "singlepass");
-        assert_eq!(poi_witness_compiler_name(3, 3), "default");
-    }
-
-    #[test]
     fn eager_cache_selection_limits_railgun_shapes_and_keeps_poi_variants() {
         let source = ArtifactSource::default();
         let full_manifest = source
@@ -1544,7 +1505,7 @@ mod tests {
         let source = ArtifactSource::default().with_cache_dir(dir.clone());
         let variant = ProverCacheVariant {
             variant: "01x02".into(),
-            poi_shape: None,
+            is_poi: false,
         };
         let paths = source.artifact_paths(&variant.variant);
         std::fs::create_dir_all(paths.wasm.parent().expect("artifact dir"))
