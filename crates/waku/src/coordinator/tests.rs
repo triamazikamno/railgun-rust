@@ -609,6 +609,50 @@ async fn wrong_topic_filter_push_does_not_hide_the_subscribed_copy() {
     assert!(received.try_recv().is_err(), "duplicate is dropped");
 }
 
+#[tokio::test]
+async fn filter_subscriptions_are_renewed_before_nodes_expire_them() {
+    const NODE_EXPIRY: Duration = Duration::from_mins(2);
+    let mut node = test_node(DiscoveryConfig::default());
+    let (transport_tx, mut commands) = mpsc::channel(64);
+    node.transport_tx = transport_tx;
+    let (sender, _received) = mpsc::channel(4);
+    node.ops.filter.lock().await.subscriptions.insert(
+        SubId::next(&AtomicU64::new(0)),
+        Subscription {
+            pubsub_topic: "/waku/2/rs/1/0".to_string(),
+            content_topics: vec!["/railgun/v2/0-1-transact/json".to_string()],
+            sender,
+            dropped_since_log: 0,
+            last_drop_log: None,
+        },
+    );
+    let peer_id = PeerId::random();
+    node.handle_transport_event(TransportEvent::ConnectionEstablished { peer_id })
+        .await;
+    node.handle_transport_event(TransportEvent::IdentifyReceived {
+        peer_id,
+        protocols: vec![protocols::filter::FILTER_SUBSCRIBE_CODEC.to_string()],
+        addrs: Vec::new(),
+    })
+    .await;
+
+    let start = Instant::now();
+    let mut subscribed_at = start;
+    for now in (0..300).map(|second| start + Duration::from_secs(second)) {
+        node.handle_tick(now).await;
+        while let Ok(command) = commands.try_recv() {
+            if matches!(command, TransportCmd::SendFilterSubscribe { peer_id: to, .. } if to == peer_id)
+            {
+                subscribed_at = now;
+            }
+        }
+        assert!(
+            now - subscribed_at < NODE_EXPIRY / 2,
+            "one lost renewal must not expire the subscription"
+        );
+    }
+}
+
 fn quiet_config() -> WakuConfig {
     let mut config = WakuConfig::default();
     config.discovery.enr_trees.clear();

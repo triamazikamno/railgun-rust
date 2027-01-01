@@ -354,15 +354,6 @@ impl WakuNode {
         rx.await.map_err(|_| WakuError::Cancelled)?
     }
 
-    fn filter_peers(&self) -> Vec<PeerId> {
-        let book = self.inner.peer_book.read();
-        book.connected
-            .iter()
-            .filter(|p| book.peers.get(p).is_some_and(|s| s.supports_filter))
-            .copied()
-            .collect()
-    }
-
     async fn await_filter_result<T, F>(
         &self,
         waiter_rx: oneshot::Receiver<Result<T, WakuError>>,
@@ -473,7 +464,7 @@ impl WakuNode {
             sub_id
         };
 
-        let peers = self.filter_peers();
+        let peers = self.inner.filter_peers();
         if peers.is_empty() {
             debug!(
                 ?sub_id,
@@ -514,7 +505,7 @@ impl WakuNode {
             ));
         }
 
-        let peers = self.filter_peers();
+        let peers = self.inner.filter_peers();
         if peers.is_empty() {
             return Err(WakuError::NoPeersAvailable);
         }
@@ -551,7 +542,7 @@ impl WakuNode {
 
     /// Unsubscribe from all content topics for the given pubsub topic.
     pub async fn filter_unsubscribe_all(&self, pubsub_topic: String) -> Result<(), WakuError> {
-        let peers = self.filter_peers();
+        let peers = self.inner.filter_peers();
         if peers.is_empty() {
             return Err(WakuError::NoPeersAvailable);
         }

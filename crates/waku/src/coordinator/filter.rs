@@ -3,6 +3,10 @@ use super::*;
 
 const DEDUP_CACHE_SIZE: usize = 500;
 
+/// Nodes drop a subscription that is not renewed in time. Railgun's nodes allow two minutes, so
+/// this leaves room for one lost renewal.
+const RENEWAL_INTERVAL: Duration = Duration::from_secs(45);
+
 /// Unique identifier for a filter subscription.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct SubId(u64);
@@ -61,6 +65,8 @@ pub(super) struct FilterState {
     pub(super) next_batch_id: AtomicU64,
     /// Pending unsubscribe batches.
     pub(super) batches: HashMap<u64, FilterBatch>,
+    /// When the subscriptions were last renewed on every peer.
+    last_renewal: Option<Instant>,
 }
 
 impl Default for FilterState {
@@ -72,6 +78,7 @@ impl Default for FilterState {
             next_sub_id: AtomicU64::default(),
             next_batch_id: AtomicU64::default(),
             batches: HashMap::default(),
+            last_renewal: None,
         }
     }
 }
@@ -338,6 +345,32 @@ impl NodeInner {
         for (sub_id, pubsub_topic, content_topics) in subs_to_send {
             self.send_subscribe_request(peer_id, sub_id, pubsub_topic, content_topics)
                 .await;
+        }
+    }
+
+    pub(super) fn filter_peers(&self) -> Vec<PeerId> {
+        let book = self.peer_book.read();
+        book.connected
+            .iter()
+            .filter(|p| book.peers.get(p).is_some_and(|s| s.supports_filter))
+            .copied()
+            .collect()
+    }
+
+    /// Renews every subscription on every connected filter peer once per `RENEWAL_INTERVAL`.
+    pub(super) async fn renew_subscriptions(&self, now: Instant) {
+        {
+            let mut filter = self.ops.filter.lock().await;
+            if filter
+                .last_renewal
+                .is_some_and(|last| now.duration_since(last) < RENEWAL_INTERVAL)
+            {
+                return;
+            }
+            filter.last_renewal = Some(now);
+        }
+        for peer_id in self.filter_peers() {
+            self.subscribe_on_peer(peer_id).await;
         }
     }
 }

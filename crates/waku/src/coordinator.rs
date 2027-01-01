@@ -635,6 +635,7 @@ impl NodeInner {
                 subscription.last_drop_log = Some(now);
             }
         }
+        self.renew_subscriptions(now).await;
 
         self.maybe_dial();
     }
