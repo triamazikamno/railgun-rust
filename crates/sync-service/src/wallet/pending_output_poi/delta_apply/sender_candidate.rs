@@ -293,7 +293,7 @@ async fn collect_passive_retirements(
         {
             continue;
         }
-        if entry.change.is_empty() || valid(&entry.change).await? {
+        if entry.required_for_deletion.is_empty() || valid(&entry.required_for_deletion).await? {
             deletes.push(entry.candidate.semantic_id());
         } else {
             updates.push(entry.candidate.change_evidence());

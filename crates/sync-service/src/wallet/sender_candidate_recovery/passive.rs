@@ -80,7 +80,7 @@ impl PassiveSenderRetirements {
 pub(in crate::wallet) struct PassiveRetirement<'a> {
     pub candidate: &'a SenderTransactionCandidate,
     pub required: Vec<BlindedCommitmentData>,
-    pub change: Vec<BlindedCommitmentData>,
+    pub required_for_deletion: Vec<BlindedCommitmentData>,
 }
 
 impl OutputPoiRecoveryRun<'_> {
@@ -228,29 +228,30 @@ impl PassiveSenderRetirement {
             .copied()
             .map(BlindedCommitmentData::unshield)
             .collect::<Vec<_>>();
-        let mut change = Vec::new();
+        let mut required_for_deletion = Vec::new();
         if !self.no_private_outputs {
             let outputs =
                 classify_qualified_sender_outputs(&self.candidate, snapshot, &cfg.scan_keys)?;
-            change = outputs.required_change(&self.fence);
             if self.candidate.change_evidence_only {
-                // Active recovery can still need the same notes to replace a
-                // stale external proof, even after change validates or is spent.
-                required.append(&mut change);
-            }
-            if !self
+                required.extend(outputs.required_for_retirement(&self.fence));
+            } else if self
                 .candidate
                 .unshield
                 .as_ref()
                 .is_some_and(|work| work.outputs_handed_off)
             {
+                // Settle the unshield independently. A pending proof can become
+                // obsolete, so keep its notes until the output itself is Valid.
+                required_for_deletion = outputs.required_for_retirement(&self.fence);
+            } else {
+                required_for_deletion = outputs.required_change(&self.fence);
                 required.extend(outputs.external_outputs);
             }
         }
         Some(PassiveRetirement {
             candidate: &self.candidate,
             required,
-            change,
+            required_for_deletion,
         })
     }
 }

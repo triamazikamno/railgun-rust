@@ -1778,7 +1778,16 @@ async fn passive_retirement_leaves_handed_off_output_pending_when_unshield_is_va
     ))
     .await;
     fixture.cfg.proof_maintenance = false;
-    let reconcile = async || {
+    let chain = fixture.cfg.chain.chain_id;
+    let change = fixture.wallet_utxos[1].utxo.poi.blinded_commitment;
+    let reconcile = async |valid: &[FixedBytes<32>]| {
+        seed_data_plane_poi_cache(
+            &fixture.public_data_plane,
+            chain,
+            fixture.list_key,
+            ready_poi_cache(chain, fixture.list_key, valid),
+        )
+        .await;
         seed_valid_unshield(&fixture).await;
         check_passive_senders(
             &fixture.db,
@@ -1791,21 +1800,19 @@ async fn passive_retirement_leaves_handed_off_output_pending_when_unshield_is_va
         )
         .await;
     };
-    reconcile().await;
+    reconcile(&[change]).await;
     let paused =
         wallet_ppoi_workflow_status_for_test(&fixture.db, &fixture.cfg, &[fixture.list_key], 0);
     assert_eq!(paused.unchecked, 1);
     assert!(
         fixture
             .stored_candidate()
-            .expect("retain change evidence")
+            .expect("retain the unresolved fee note")
             .unshield
             .is_none()
     );
-    let chain = fixture.cfg.chain.chain_id;
     let wallet = fixture.cfg.cache_key.as_str();
     let candidate = &fixture.candidate;
-    let change = fixture.wallet_utxos[1].utxo.poi.blinded_commitment;
     let fee = fixture
         .db
         .get_pending_output_poi_context(chain, wallet, &candidate.outputs[0].commitment)
@@ -1820,14 +1827,7 @@ async fn passive_retirement_leaves_handed_off_output_pending_when_unshield_is_va
             .unwrap()
             .derived_blinded_commitment;
     for (valid, retained) in [(vec![change], true), (vec![change, fee_commitment], false)] {
-        seed_data_plane_poi_cache(
-            &fixture.public_data_plane,
-            chain,
-            fixture.list_key,
-            ready_poi_cache(chain, fixture.list_key, &valid),
-        )
-        .await;
-        reconcile().await;
+        reconcile(&valid).await;
         assert_eq!(
             fixture.stored_candidate().is_some(),
             retained,

@@ -72,6 +72,34 @@ async fn recipient_valid_plane(db: &Arc<DbStore>, group: &MigrationGroup) -> Cha
     plane
 }
 
+async fn materialize_retained_sender(
+    request: OutputPoiRecoveryRequest<'_>,
+) -> crate::wallet::SenderCandidateRecoveryReport {
+    let cfg = request.cfg;
+    let candidates = request
+        .cache_store
+        .list_sender_transaction_candidates(cfg.chain.chain_id, &cfg.cache_key)
+        .unwrap();
+    assert_eq!(candidates.len(), 1, "recipient note lost during pause");
+    let replay =
+        crate::wallet::saved_poi_compatibility::reconstruct_incompatible_sender_candidates(
+            &request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.awaiting_public_txid_data, 0);
+    assert_eq!(replay.retrying, 0);
+    let report = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
+        replacement_outputs: replay.replacement_outputs,
+        output_recovery: request,
+        candidates,
+        unshield_attempts: &SenderUnshieldAttempts::default(),
+    })
+    .await;
+    assert_eq!(report.retired_locally_valid, 0);
+    report
+}
+
 async fn recover_change(
     db: &Arc<DbStore>,
     plane: &ChainPublicDataPlane,
@@ -83,10 +111,6 @@ async fn recover_change(
     let lists = default_active_poi_list_keys();
     let runtime = test_artifact_poi_runtime();
     let cfg = &group.cfg;
-    let candidates = db
-        .list_sender_transaction_candidates(cfg.chain.chain_id, &cfg.cache_key)
-        .unwrap();
-    assert_eq!(candidates.len(), 1, "recipient note lost during pause");
     let mut handle = test_wallet_handle(wallet.clone());
     handle.cache_key = cfg.cache_key.clone();
     let cancel = CancellationToken::new();
@@ -112,14 +136,7 @@ async fn recover_change(
         wallet_utxos: &wallet,
         force_retry: false,
     };
-    let report = materialize_sender_transaction_candidates(SenderCandidateRecoveryRequest {
-        replacement_outputs: BTreeSet::new(),
-        output_recovery: request(),
-        candidates,
-        unshield_attempts: &SenderUnshieldAttempts::default(),
-    })
-    .await;
-    assert_eq!(report.retired_locally_valid, 0);
+    let report = materialize_retained_sender(request()).await;
     let recovered =
         build_output_poi_recovery_chunk_from_public_cache(PublicTxidRecoveryBuildRequest {
             request: &request(),
@@ -216,6 +233,7 @@ async fn seed_handed_off_fee(
     db: &DbStore,
     group: &mut MigrationGroup,
     root: U256,
+    obsolete_proof: bool,
 ) -> (WalletUtxo, FixedBytes<32>) {
     let source = &group.candidate.source;
     let keys = &group.cfg.scan_keys;
@@ -275,12 +293,17 @@ async fn seed_handed_off_fee(
         outputs_handed_off: true,
     });
     save_candidate(db, &group.candidate);
-    save_fee_context(db, group, &fee);
+    save_fee_context(db, group, &fee, obsolete_proof);
     seed_txid_artifact(db, &group.cfg, vec![fee, unshield]).await;
     (spend, txid)
 }
 
-fn save_fee_context(db: &DbStore, group: &MigrationGroup, fee: &IndexedRailgunTransaction) {
+fn save_fee_context(
+    db: &DbStore,
+    group: &MigrationGroup,
+    fee: &IndexedRailgunTransaction,
+    obsolete_proof: bool,
+) {
     let mut pending = group.pending[0].clone();
     pending.required_poi_list_keys = default_active_poi_list_keys();
     pending.railgun_txid = fee.railgun_txid();
@@ -293,6 +316,9 @@ fn save_fee_context(db: &DbStore, group: &MigrationGroup, fee: &IndexedRailgunTr
             current_poi_fixture("ppoi_3x3_two_outputs").pre_tx_poi,
         )]),
     )]);
+    if obsolete_proof {
+        pending = previous_key_pending_context(&pending);
+    }
     db.put_pending_output_poi_context(&pending).unwrap();
 }
 
@@ -319,8 +345,42 @@ async fn validate_fee_batch(plane: &ChainPublicDataPlane, cfg: &WalletConfig) {
         .expect("validate cached fee and unshield rows");
 }
 
+async fn fee_batch_plane(
+    db: &Arc<DbStore>,
+    cfg: &WalletConfig,
+    txid: FixedBytes<32>,
+    valid: &[FixedBytes<32>],
+) -> ChainPublicDataPlane {
+    let plane = test_public_data_plane_with_poi_service(db);
+    let chain_id = cfg.chain.chain_id;
+    validate_fee_batch(&plane, cfg).await;
+    for key in default_active_poi_list_keys() {
+        let mut cache = unshield_submission::ready_poi_cache(chain_id, key, valid);
+        cache
+            .apply_verified_artifact_events(&[poi::artifacts::SnapshotEvent {
+                event_index: cache.progress().next_event_index,
+                blinded_commitment: txid.0,
+                signature: [0; 64],
+                event_type: PoiEventType::Unshield,
+            }])
+            .unwrap();
+        cache.accept_current_roots();
+        seed_data_plane_poi_cache(&plane, chain_id, key, cache).await;
+    }
+    plane
+}
+
 #[tokio::test]
 async fn paused_handed_off_fee_preserves_change_after_unshield_validation() {
+    check_fee_recovery_after_restart(false).await;
+}
+
+#[tokio::test]
+async fn paused_valid_change_preserves_fee_for_proof_replacement_after_restart() {
+    check_fee_recovery_after_restart(true).await;
+}
+
+async fn check_fee_recovery_after_restart(change_valid: bool) {
     let root_dir = temp_db_root();
     let open = || {
         Arc::new(
@@ -332,30 +392,18 @@ async fn paused_handed_off_fee_preserves_change_after_unshield_validation() {
     };
     let (mut group, change) = payment_with_change();
     let (forest, root) = input_forest(&group);
-    let (spend, txid) = seed_handed_off_fee(&open(), &mut group, root).await;
+    let (spend, txid) = seed_handed_off_fee(&open(), &mut group, root, change_valid).await;
     group.cfg.proof_maintenance = false;
     let db = open();
-    let plane = test_public_data_plane_with_poi_service(&db);
-    let chain_id = group.cfg.chain.chain_id;
-    validate_fee_batch(&plane, &group.cfg).await;
     let lists = default_active_poi_list_keys();
-    let inputs = [
+    let mut valid = vec![
         group.input.utxo.poi.blinded_commitment,
         spend.utxo.poi.blinded_commitment,
     ];
-    for key in &lists {
-        let mut cache = unshield_submission::ready_poi_cache(chain_id, *key, &inputs);
-        cache
-            .apply_verified_artifact_events(&[poi::artifacts::SnapshotEvent {
-                event_index: cache.progress().next_event_index,
-                blinded_commitment: txid.0,
-                signature: [0; 64],
-                event_type: PoiEventType::Unshield,
-            }])
-            .unwrap();
-        cache.accept_current_roots();
-        seed_data_plane_poi_cache(&plane, chain_id, *key, cache).await;
+    if change_valid {
+        valid.push(change.utxo.poi.blinded_commitment);
     }
+    let plane = fee_batch_plane(&db, &group.cfg, txid, &valid).await;
     let wallet = vec![group.input.clone(), spend, change.clone()];
     let mut handle = test_wallet_handle(wallet.clone());
     handle.cache_key = group.cfg.cache_key.clone();
@@ -374,12 +422,23 @@ async fn paused_handed_off_fee_preserves_change_after_unshield_validation() {
         1,
         "only the fee is pending"
     );
+    plane.shutdown().await;
+    drop((plane, db));
+
     group.cfg.proof_maintenance = true;
+    let db = open();
+    let plane = fee_batch_plane(&db, &group.cfg, txid, &valid).await;
     let report = recover_change(&db, &plane, &group, &change, forest, wallet).await;
-    assert_eq!(
-        report.covered_by_pending_contexts, 1,
-        "reuse the saved fee proof"
-    );
+    if change_valid {
+        // With no prover configured, only the replacement fee proof should retry.
+        assert_eq!(report.retrying, 1);
+        assert_eq!(report.covered_by_pending_contexts, 0);
+    } else {
+        assert_eq!(
+            report.covered_by_pending_contexts, 1,
+            "reuse the saved fee proof"
+        );
+    }
     plane.shutdown().await;
     drop((plane, db));
     fs::remove_dir_all(root_dir).unwrap();

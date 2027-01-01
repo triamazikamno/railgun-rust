@@ -34,8 +34,8 @@ pub struct SenderTransactionCandidate {
     pub wallet_spends: Vec<SenderTransactionCandidateSpend>,
     pub outputs: Vec<SenderTransactionCandidateOutput>,
     pub unshield: Option<SenderTransactionCandidateUnshield>,
-    /// All outgoing work has completed or moved to pending contexts. Only
-    /// reconstruction of an unspent sibling still needs these notes.
+    /// All outgoing work has completed or moved to pending contexts. Keep the
+    /// notes for change recovery or replacement of an obsolete proof.
     pub change_evidence_only: bool,
 }
 
