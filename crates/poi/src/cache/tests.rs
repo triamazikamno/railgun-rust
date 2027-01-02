@@ -362,6 +362,77 @@ fn local_proofs_match_merkle_forest_for_representative_leaves() {
 }
 
 #[test]
+fn repeated_listing_in_a_later_tree_keeps_proofs_on_the_first_entry() {
+    let mut cache = PoiCache::new(identity());
+    let commitment = FixedBytes::from([0x22; 32]);
+    let leaf = U256::from_be_bytes(commitment.0);
+    cache
+        .apply_poi_leaves(0, &[leaf, U256::from(1)])
+        .expect("apply first listing");
+    let first_root = cache.current_roots()[&0];
+
+    cache
+        .apply_verified_artifact_events(&[SnapshotEvent {
+            event_index: TREE_LEAF_COUNT,
+            blinded_commitment: commitment.0,
+            signature: [0; 64],
+            event_type: PoiEventType::Shield,
+        }])
+        .expect("apply repeat from artifact");
+    cache
+        .apply_poi_leaves(2 * TREE_LEAF_COUNT, &[leaf])
+        .expect("apply repeat from RPC");
+    cache.accept_current_roots();
+
+    let proofs = cache
+        .poi_merkle_proofs(&[commitment])
+        .expect("prove repeated commitment");
+
+    assert_eq!(proofs[0].root, U256::from_be_bytes(first_root.0));
+}
+
+#[test]
+fn loading_a_snapshot_that_followed_a_repeat_restores_the_first_entry() {
+    let mut cache = PoiCache::new(identity());
+    let commitment = FixedBytes::from([0x22; 32]);
+    let leaf = U256::from_be_bytes(commitment.0);
+    cache
+        .apply_poi_leaves(0, &[U256::from(1), leaf])
+        .expect("apply first listing");
+    cache
+        .apply_poi_leaves(TREE_LEAF_COUNT, &[leaf, U256::from(2)])
+        .expect("apply repeat");
+    let first_root = cache.current_roots()[&0];
+    let first_positions = cache.snapshot.position_by_blinded_commitment.clone();
+
+    // Earlier releases recorded the latest position instead.
+    cache.snapshot.position_by_blinded_commitment.insert(
+        commitment,
+        PoiCachePosition {
+            global_index: TREE_LEAF_COUNT,
+            tree_number: 1,
+            tree_position: 0,
+        },
+    );
+    let bytes = cache.to_bytes().expect("encode earlier snapshot");
+    let mut loaded = PoiCache::from_bytes(&bytes, &identity()).expect("load earlier snapshot");
+    assert_eq!(
+        loaded.snapshot.position_by_blinded_commitment,
+        first_positions
+    );
+
+    loaded
+        .apply_poi_leaves(2 * TREE_LEAF_COUNT, &[leaf])
+        .expect("apply another repeat");
+    loaded.accept_current_roots();
+    let proofs = loaded
+        .poi_merkle_proofs(&[commitment])
+        .expect("prove repeated commitment");
+
+    assert_eq!(proofs[0].root, U256::from_be_bytes(first_root.0));
+}
+
+#[test]
 fn missing_local_proof_data_fails_closed() {
     let mut cache = PoiCache::new(identity());
     let present = FixedBytes::from([0x22; 32]);

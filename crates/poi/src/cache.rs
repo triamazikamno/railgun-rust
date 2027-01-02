@@ -598,7 +598,9 @@ impl PoiCache {
             });
         }
         snapshot.forest.compute_roots();
-        Ok(Self { snapshot })
+        let mut cache = Self { snapshot };
+        cache.restore_first_positions();
+        Ok(cache)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, PoiCacheError> {
@@ -703,6 +705,40 @@ impl PoiCache {
         Ok(())
     }
 
+    /// Keeps the first position of a commitment the list repeats. A proof names its entry's tree
+    /// root, so following a repeat into a later tree would let the list operator recognise the
+    /// note when it is spent.
+    fn record_position(&mut self, blinded_commitment: FixedBytes<32>, position: PoiCachePosition) {
+        self.snapshot
+            .position_by_blinded_commitment
+            .entry(blinded_commitment)
+            .or_insert(position);
+    }
+
+    /// Applies the `record_position` rule to snapshots from releases that kept the latest position.
+    /// Every leaf records a position, so fewer positions than leaves means the list repeated one.
+    fn restore_first_positions(&mut self) {
+        let PoiCacheSnapshot {
+            forest,
+            position_by_blinded_commitment: positions,
+            ..
+        } = &mut self.snapshot;
+        if positions.len() >= forest.leaf_count() {
+            return;
+        }
+        positions.clear();
+        for leaf in forest.leaves_beyond(&MerkleForest::new()) {
+            positions
+                .entry(FixedBytes::from(leaf.hash.to_be_bytes::<32>()))
+                .or_insert_with(|| PoiCachePosition {
+                    global_index: u64::from(leaf.tree_number) * TREE_LEAF_COUNT
+                        + leaf.tree_position,
+                    tree_number: leaf.tree_number,
+                    tree_position: leaf.tree_position,
+                });
+        }
+    }
+
     #[must_use]
     pub fn root_at_global_index(&self, global_index: u64) -> Option<FixedBytes<32>> {
         let (tree_number, tree_position) = normalize_tree_position(0, global_index);
@@ -780,7 +816,7 @@ impl PoiCache {
                     hash: *leaf,
                 })?;
                 let blinded_commitment = FixedBytes::from(leaf.to_be_bytes::<32>());
-                self.snapshot.position_by_blinded_commitment.insert(
+                self.record_position(
                     blinded_commitment,
                     PoiCachePosition {
                         global_index,
@@ -951,7 +987,7 @@ impl PoiCache {
                 hash: leaf,
             })?;
             let blinded_commitment = FixedBytes::from(leaf.to_be_bytes::<32>());
-            self.snapshot.position_by_blinded_commitment.insert(
+            self.record_position(
                 blinded_commitment,
                 PoiCachePosition {
                     global_index,
